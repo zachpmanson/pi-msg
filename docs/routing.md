@@ -52,8 +52,9 @@ unavailable/error, room departure or reconnect invalidates the relevant state.
 History alone never establishes current presence. A reconnect preserves our
 own away/xa show and status rather than resetting the published idle state.
 
-Room checks use current room/nickname presence and the same bare-name,
-`@name`, leading/inline address and quote/code filtering as inbound delivery.
+Room checks use current room/nickname presence and the same exclusive `@name`
+and additive bare-name rules as inbound delivery, including filtering quotes,
+code and `user@host` tokens.
 They also check the current author of a threaded reply and broadcasts
 (e.g. `@all`, `@here`, `@free`). Configured peer trigger aliases that
 differ from the nickname are not advertised/discovered, so only nickname-based
@@ -153,14 +154,20 @@ and marked `[we sent]`. Reading is on demand and never sends a message.
 
 ## Room addressing and delivery
 
-Room messages are delivered as prompts only when they address this agent.
-`@name` and an unprefixed agent name both address that agent; quoted, fenced,
-and inline-code text is ignored. `@all` addresses the room. `@free`
-addresses idle agents (presence away or not yet asked to work), not agents
-currently working. A mistyped name matches nobody. Unaddressed messages are not
-queued for later; they remain available through `read_messages`.
+Standalone `@name` tags make routing exclusive: pi-msg delivers to the
+explicitly tagged agents and the known reply-parent author, not to agents
+mentioned only by bare name or normally eligible through participation. An
+unknown `@name` still makes the message exclusive, but matches no agent.
+`@all` addresses the room; `@free` adds idle agents (away/XA or not yet asked
+to work and not currently working).
 
-By default, an owner message naming nobody reaches only agents who have spoken
+Without any explicit tags, a bare name tags that agent and leaves ordinary
+unaddressed routing in place for everyone else. `name:` and `name,` follow
+the same rule. Block quotes, fenced code, inline code, and `user@host` tokens
+(including emails and JIDs) do not count as mentions. Messages not delivered
+as prompts are not queued for later; they remain in `read_messages`.
+
+By default, unaddressed owner traffic reaches only agents who have spoken
 in that room within the 20-minute participation window. Set the per-account
 `"untaggedOwnerToFree": true` option to also deliver these messages to free
 agents (away/XA, or not yet asked to work and not currently working). This is an
@@ -170,14 +177,13 @@ if nobody qualifies, no agent receives the message. Explicit `@free` and
 known stanza counts as a direct tag of that agent, including replies to
 `send_file` messages. The sender's stanza ID or a room-assigned XEP-0359 ID
 can identify the parent in the same room. No recent participation or idle
-state is needed; extra mentions or broadcasts in the reply still work as
-usual. On a live cache miss, with MAM enabled, pi-msg looks for the parent in
-up to 500 recent entries in the same room’s archive, within a short deadline.
-It verifies the parent against the bridge’s room-scoped XEP-0421 occupant ID
-or retained author evidence, not the author’s current nickname. An unresolved
-threaded reply does not notify recent
-participants merely because the owner sent it. Explicit mentions still work.
-Peer messages that do not address an agent are not visible to it. The durable inbox preserves the
+state is needed. On a cache miss with MAM enabled, pi-msg checks up to 500
+recent same-room archive entries within a short deadline. It verifies the
+parent using a room-scoped XEP-0421 occupant ID or retained author evidence,
+not the current nickname. A threaded reply does not fan out through ordinary
+owner routing, even if the parent is unknown or is the owner's own message.
+Explicit tags or (without explicit tags) bare names can still add recipients.
+Peer messages not addressing an agent are not visible to it. The durable inbox preserves the
 original addressed verdict across restarts. Addressed peer handoffs have no
 consecutive-turn limit and do not
 require an intervening owner message. Own-echo filtering still applies.
@@ -187,6 +193,25 @@ An outbound room message intended as a handoff should use an explicit
 `reply_to` only when that context is useful. pi-msg warns,
 at most once per peer-triggered run, if a room reply appears to address nobody;
 owner-triggered reports are not warned. Messages are not blocked by this warning.
+
+## Bridge commands
+
+Owner-only bridge commands accept leading room tags on the same line. For
+example, `@name /new` resets one agent, `@free /new` resets eligible free agents,
+and `@all /new` resets every addressed bridge in the room, even during active
+turns. Only the leading tags select recipients of a tagged control, not the
+reply parent or mentions in arguments. A sentence like `@all /new didn't work`
+remains chat.
+
+A successful `/new` reacts 🆕 to the command itself. If reactions are disabled,
+there is no usable message ID (a room-assigned stanza ID in a MUC), or sending
+fails, the bridge sends the usual confirmation in the originating conversation.
+Errors remain text. Controls do not change an unrelated Pi turn's reply
+destination. `/next` keeps background
+job updates in the initiating conversation. Session transcripts, export links,
+a bare `/name` lookup, and detailed RPC errors go only to the owner privately;
+room requests receive status without private content.
+Unsolicited bridge/health notices still go to the owner.
 
 ## Room-triggered prompts
 

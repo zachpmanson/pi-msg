@@ -11,11 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"mellium.im/xmpp/jid"
 )
@@ -1240,7 +1243,7 @@ func (b *Bridge) onInbound(m InboundMessage) {
 	if m.Direct {
 		// Owner 1:1: origin is the owner; no separate sender. The reaction target
 		// is this message (routed to its full from-JID).
-		b.handleCanonical(m.Body, "", b.acct.Owner, "", m.From, m.ID, b.replyContext(m), nil, m.Markable)
+		b.handleCanonical(m.Body, m)
 		return
 	}
 	b.handleRoom(m)
@@ -1279,8 +1282,7 @@ func (b *Bridge) handleReaction(m InboundMessage) {
 	// another occupant's message is somebody else's conversation: with no ambient
 	// buffer and no passive awareness (#106), waking on it would be the last
 	// surviving room path where a non-addressing message costs a turn — and an
-	// owner's reaction to a peer's message is that peer's business, exactly as an
-	// owner reply to it is (ownerDirectedElsewhere).
+	// owner's reaction to a peer's message is that peer's business.
 	if !m.Direct {
 		if b.xmpp != nil && b.xmpp.replyTargetOther(m.ReactionID) {
 			b.log("info", fmt.Sprintf("reaction from %s dropped: it targets another agent's message (#106)", render))
@@ -1366,13 +1368,13 @@ type roomNotice struct {
 
 // roomNoticeFor selects the pointer block for a room-triggered prompt (#58): E
 // when the message replies to one of ours, C when the owner spoke to the room
-// without naming anyone, F when someone summoned the room's away agents with
+// via ordinary owner routing, F when someone summoned the room's away agents with
 // @free, A otherwise. It returns nil for a non-room turn, which keeps the
 // header+body form (owner DMs, initial prompts).
 //
 // The owner's C block covers both an admitted untagged message and an @free
-// summons, but not @everyone, which is an aimed broadcast and reads as a tag. C is deliberately not selectable by a peer: only the
-// owner can speak to the room without naming anyone.
+// summons, but not @everyone, which reads as a tag. C is not selectable by a
+// peer: only the owner can reach agents who aren't addressed.
 func (b *Bridge) roomNoticeFor(m InboundMessage) *roomNotice {
 	if m.Room == "" {
 		return nil
@@ -1380,11 +1382,12 @@ func (b *Bridge) roomNoticeFor(m InboundMessage) *roomNotice {
 	if m.ReplyToID != "" && b.replyToOwnMessage(m) {
 		return &roomNotice{kind: noticeReplyToOwn, parentID: m.ReplyToID}
 	}
-	explicit, _ := b.matchTriggerExplicit(m.Room, m.Body)
-	if m.FromOwner && !explicit && !broadcastsToAll(m.Body) {
+	addr := parseRoomAddressing(m.Body)
+	named, _ := addr.matchName(b.acct.TriggerFor(m.Room))
+	if m.FromOwner && !named && !addr.hasAny(broadcastHandles) {
 		return &roomNotice{kind: noticeOwnerBroadcast}
 	}
-	if !explicit && freeOnlyBroadcast(m.Body) {
+	if !named && addr.hasAny(freeHandles) && !addr.hasAny(broadcastHandles) {
 		return &roomNotice{kind: noticeFreeBroadcast}
 	}
 	return &roomNotice{kind: noticeTag}
@@ -1414,77 +1417,51 @@ const (
 // word when a bare mention was the only reason we were addressed (else "") —
 // the false-trigger counter.
 func (b *Bridge) classify(m InboundMessage) (roomAction, string, string) {
-	addressed, stripped := b.matchTrigger(m.Room, m.Body)
-	explicit, _ := b.matchTriggerExplicit(m.Room, m.Body)
-	mention := ""
-	if addressed {
-		mention = b.bareMention(m.Room, m.Body)
+	addr := parseRoomAddressing(m.Body)
+	trig := b.acct.TriggerFor(m.Room)
+	action := actionCommentary
+	if m.FromOwner {
+		action = actionCanonical
+		if targets, command := taggedRoomCommand(addr.body); command != "" {
+			// Unlike chat, a tagged control never implicitly targets a reply
+			// parent or an agent mentioned in its arguments.
+			if trig != "" && (targets.hasHandle(trig) || targets.hasAny(broadcastHandles) ||
+				(targets.hasAny(freeHandles) && (m.Addressed || b.freeForSummons()))) {
+				return action, command, ""
+			}
+			return actionNotOurs, m.Body, ""
+		}
+	}
+	if named, stripped := addr.matchName(trig); named {
+		mention := addr.bareMention(trig)
 		if mention != "" {
 			b.log("notice", fmt.Sprintf("bare-name mention %q from %q in %s addressed us", mention, m.Nick, m.Room))
 		}
+		return action, stripped, mention
 	}
-	// The presence gate: an @free body reaches us only while we are free — away,
-	// or a bridge nothing has been asked of yet. m.Addressed means the message
-	// cleared this gate when it first arrived and is being re-delivered from the
-	// durable queue (a restart empties the presence we would re-derive it from),
-	// so the verdict travels with it rather than being recomputed.
-	replyToOwn := b.replyToOwnMessage(m)
-	if !m.Addressed && !explicit && !replyToOwn && freeOnlyBroadcast(m.Body) && !b.freeForSummons() {
-		b.log("info", fmt.Sprintf("free broadcast in %s from %q skipped: we are not free", m.Room, m.Nick))
+	// A durable inbox entry already cleared admission before any presence or
+	// stanza history changes. A reply to our own stanza is independently aimed.
+	if m.Addressed || b.replyToOwnMessage(m) || (trig != "" && addr.hasAny(broadcastHandles)) {
+		return action, m.Body, ""
+	}
+	if trig != "" && addr.hasAny(freeHandles) && b.freeForSummons() {
+		return action, m.Body, ""
+	}
+	// A standalone @handle opts out of ordinary delivery, even if it is a
+	// typo or its recipient is absent from our roster. Bare names only add
+	// recipients; to everyone else the message follows unaddressed routing.
+	if len(addr.handles) != 0 || !m.FromOwner {
 		return actionNotOurs, m.Body, ""
 	}
-	switch {
-	case m.FromOwner:
-		// The owner is trusted traffic, so an owner room message needs no
-		// mention to reach us — but only an owner message that names nobody is
-		// a broadcast. A tag or a stanza reply picks out an account, and the
-		// message belongs to that account alone (#106).
-		if addressed {
-			if explicit {
-				return actionCanonical, stripped, ""
-			}
-			// @everyone / @free (and we are away): a broadcast, body intact.
-			return actionCanonical, m.Body, ""
-		}
-		if replyToOwn {
-			return actionCanonical, m.Body, ""
-		}
-		// A threaded reply is never an unnamed owner broadcast. If its parent
-		// is unknown or belongs to anyone else (including the owner), don't
-		// notify recent participants. Explicit body addressing still works.
-		if m.ReplyToID != "" && !m.Addressed {
-			return actionNotOurs, m.Body, ""
-		}
-		if who, why := b.ownerDirectedElsewhere(m); who != "" {
-			b.log("notice", fmt.Sprintf("owner message in %s is directed at %s (%s), not us — not delivering", m.Room, who, why))
-			return actionNotOurs, m.Body, ""
-		}
-		// Unnamed owner messages continue the conversation for recent room
-		// participants. Waking other free agents is opt-in; explicit @free and
-		// @everyone summons were handled above. Preserve prior admission when
-		// replaying the durable inbox, even if the setting has since changed.
-		if !m.Addressed && !b.participated(m.Room) && !(b.acct.UntaggedOwnerToFree && b.freeForSummons()) {
-			b.log("info", fmt.Sprintf("owner broadcast in %s skipped: no recent participation or enabled free-agent delivery", m.Room))
-			return actionNotOurs, m.Body, ""
-		}
-		return actionCanonical, m.Body, ""
-	case addressed:
-		return actionCommentary, stripped, mention
-	case replyToOwn:
-		// Someone answered something we said, without naming us. Treat it as
-		// addressing us (XEP-0461, #95) rather than dropping it: a reply to our
-		// own message is the one form of non-named traffic that is unambiguously
-		// meant for us.
-		return actionCommentary, m.Body, ""
-	case m.Addressed:
-		// Address-hood already established when this message was received (see
-		// InboundMessage.Addressed): it is being re-delivered from the durable
-		// queue, and the evidence that made it ours may no longer be resolvable
-		// (an emptied stanza history after a restart).
-		return actionCommentary, m.Body, ""
-	default:
+	// A threaded reply is not an unaddressed owner broadcast. The parent
+	// and body addressing were checked above, even when the parent is unknown.
+	if m.ReplyToID != "" {
 		return actionNotOurs, m.Body, ""
 	}
+	if b.participated(m.Room) || (b.acct.UntaggedOwnerToFree && b.freeForSummons()) {
+		return action, m.Body, ""
+	}
+	return actionNotOurs, m.Body, ""
 }
 
 // replyToOwnMessage reports whether m is a XEP-0461 reply to a stanza this
@@ -1498,79 +1475,6 @@ func (b *Bridge) replyToOwnMessage(m InboundMessage) bool {
 	}
 	e, ok := b.xmpp.lookupRoomReply(m.Room, m.ReplyToID)
 	return ok && e.Self
-}
-
-// ownerDirectedElsewhere reports which other account an owner message is meant
-// for, and why, or ("", "") when it is an unaddressed broadcast. It is only
-// consulted for owner messages that do not address us at all, and it is
-// deliberately about the owner: a peer's unaddressed room message is dropped
-// either way, so the extra work only exists where silence would otherwise mean
-// every agent answering a message written for one of them.
-//
-// Replies are classified separately above. Here we look for an @handle, a
-// leading "nick:" / "nick,", or a bare nick of another live occupant.
-func (b *Bridge) ownerDirectedElsewhere(m InboundMessage) (who, why string) {
-	if b.xmpp == nil {
-		return "", ""
-	}
-	if who := b.addressesOtherOccupant(m.Room, m.Body); who != "" {
-		return who, "named in the body"
-	}
-	return "", ""
-}
-
-// addressesOtherOccupant reports the nick of another occupant this room message
-// names, or "" if it names nobody but us. It shares the addressing vocabulary
-// the rest of the bridge uses (see matchTrigger), so an owner message is read
-// the same way a peer's message is.
-func (b *Bridge) addressesOtherOccupant(room, body string) string {
-	if b.xmpp == nil || room == "" {
-		return ""
-	}
-	occupants := b.xmpp.OccupantNicks(room)
-	if len(occupants) == 0 {
-		return ""
-	}
-	me := b.xmpp.ownNick(room)
-	if me == "" {
-		me = b.acct.Nick
-	}
-	trig := b.acct.TriggerFor(room)
-	ours := func(name string) bool {
-		return (me != "" && strings.EqualFold(name, me)) || (trig != "" && strings.EqualFold(name, trig))
-	}
-	scan := stripUnquoted(body)
-	if scan == "" {
-		return ""
-	}
-	for _, match := range handleRe.FindAllStringSubmatch(scan, -1) {
-		name := match[1]
-		if ours(name) {
-			continue
-		}
-		for _, occ := range occupants {
-			if strings.EqualFold(name, occ) {
-				return occ
-			}
-		}
-	}
-	// A leading "nick:" / "nick," is the colon form matchTrigger accepts, and a
-	// bare nick anywhere in an unquoted line is the bare-name form.
-	trimmed := strings.TrimSpace(body)
-	for _, occ := range occupants {
-		if ours(occ) {
-			continue
-		}
-		if len(trimmed) > len(occ) && strings.EqualFold(trimmed[:len(occ)], occ) {
-			if c := trimmed[len(occ)]; c == ':' || c == ',' {
-				return occ
-			}
-		}
-		if containsMention(scan, occ) {
-			return occ
-		}
-	}
-	return ""
 }
 
 // handleRoom routes a room message per its classification: owner → canonical
@@ -1590,17 +1494,7 @@ func (b *Bridge) handleRoom(m InboundMessage) {
 	action, body, _ := b.classify(m)
 	switch action {
 	case actionCanonical:
-		// The stanza id always travels: it can be send_message's reply_to
-		// value (#54), whether or not reactions are on.
-		// Room reactions enabled → also use the room JID as the reaction target,
-		// so auto-reacts and send_reaction hit the room message. Every reaction
-		// path needs BOTH a target jid and an id, so an id with no jid reacts to
-		// nothing.
-		reactTo := ""
-		if b.acct.ReactionsFor(m.Room) {
-			reactTo = m.Room
-		}
-		b.handleCanonical(body, m.Nick, m.Room, m.RealJID, reactTo, m.ID, b.replyContext(m), b.roomNoticeFor(m), false)
+		b.handleCanonical(body, m)
 	case actionCommentary:
 		reactTo := ""
 		if b.acct.ReactionsFor(m.Room) {
@@ -1632,46 +1526,47 @@ func senderName(nick, sender, origin string) string {
 	return "user"
 }
 
-// handleCanonical handles a trusted (owner / 1:1) message: control commands
-// dispatch directly; anything else becomes a canonical prompt. origin is the
-// jid the message arrived on (owner or room); sender is the individual (room
-// only), both surfaced to the agent for explicit reply routing. nick is the
-// sender's occupant nick in a room, "" in a 1:1 — it only names the sender in
-// the unanswered-message hint's history. markable is the inbound XEP-0333 flag
-// for a 1:1 owner message; with it, the deferred "displayed" marker is
-// registered against the prompt so it fires only when pi reads the message.
-func (b *Bridge) handleCanonical(text, nick, origin, sender, reactTo, reactID, replyTo string, notice *roomNotice, markable bool) {
+// handleCanonical dispatches controls from verified owner traffic; anything
+// else becomes a prompt. Keep the original stanza separate from parsed text.
+func (b *Bridge) handleCanonical(text string, m InboundMessage) {
+	source := b.commandSource(m)
+	origin := source.dest
+	reactTo, sender := m.From, ""
+	var notice *roomNotice
+	if !m.Direct {
+		sender = m.RealJID
+		reactTo = ""
+		if b.acct.ReactionsFor(m.Room) {
+			reactTo = m.Room
+		}
+		notice = b.roomNoticeFor(m)
+	}
+	reactID, replyTo := m.ID, b.replyContext(m)
 	t := strings.TrimSpace(text)
 	if t == "" {
-		b.inboxDrop(reactID, "", "")
+		b.inboxDrop(reactID, m.From, m.Body)
 		return
 	}
 	// A real message supersedes any pending/active reaction-only wake.
 	b.setReactionAckRun(false)
-	// Point the default reply/file destination at the message that arrived, BEFORE
-	// any dispatch. A control command produces no prompt of its own, so setting
-	// this only on the prompt path below would make a command inherit the
-	// destination of the previous turn: /export or /dump typed in the owner's 1:1
-	// would upload the session file to whatever room the agent spoke in last
-	// (zpm/beltino#56).
-	b.setTurnDest(origin, false) // the owner wrote it, so no tag is expected
-	if (strings.HasPrefix(t, "/") || strings.HasPrefix(t, "!") || t == "&") && b.handleCommand(t) {
+	if (strings.HasPrefix(t, "/") || strings.HasPrefix(t, "!") || t == "&") && b.handleCommand(t, source) {
 		// Handled in-process: it never becomes a prompt, so nothing will ever
 		// settle for it (#104).
-		b.inboxDrop(reactID, "", "")
+		b.inboxDrop(reactID, m.From, m.Body)
 		return
 	}
-	// A real prompt: point lifecycle/agent reactions at the message that drove it.
-	// The reply/file destination was already set above, before the command check.
+	// Controls have their own immutable reply destination and never take over an
+	// in-flight turn's routing. Real prompts do update the turn destination.
+	b.setTurnDest(origin, false)
 	b.inboxMarkDelivered(reactID)
 	b.setLifecycleReactTarget(reactTo, reactID)
-	b.countInbound(senderName(nick, sender, origin), reactID, t)
+	b.countInbound(senderName(m.Nick, sender, origin), reactID, t)
 	prompt := b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice)
 	// A markable 1:1 message is acknowledged only once pi starts it: register the
 	// marker against the exact prompt text and let the matching user
 	// `message_start` fire it (#73). A message with no usable stanza id, or a
 	// room message, carries no marker — the previous policy, unchanged.
-	b.promptMarked(prompt, markable, reactTo, reactID)
+	b.promptMarked(prompt, m.Direct && m.Markable, reactTo, reactID)
 	b.busyPresence("thinking…")
 }
 
@@ -1775,7 +1670,42 @@ func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID
 // handleCommand runs a recognized control command and returns true. Unknown
 // "/…" input (extension commands, /skill:name, /template) returns false so the
 // caller forwards it to pi as a prompt.
-func (b *Bridge) handleCommand(t string) bool {
+// commandSource binds output to the originating conversation and, when
+// available, an XEP-0444 target. A MUC sender's id is not a room stanza-id.
+type commandSource struct {
+	dest, reactTo, reactID string
+}
+
+func (b *Bridge) commandSource(m InboundMessage) commandSource {
+	if m.Direct {
+		return commandSource{b.acct.Owner, m.From, m.ID}
+	}
+	return commandSource{m.Room, m.Room, m.RoomStanzaID}
+}
+
+func (b *Bridge) acknowledgeNew(source commandSource, fallback string) {
+	enabled := b.acct.Reactions
+	if slices.Contains(b.acct.Rooms, source.dest) {
+		enabled = b.acct.ReactionsFor(source.dest)
+	}
+	if enabled && b.xmpp != nil && source.reactTo != "" && source.reactID != "" {
+		err := b.xmpp.encodeReaction(source.reactTo, source.reactID, []string{"🆕"})
+		if err == nil {
+			return
+		}
+		b.log("warning", "new session reaction failed: "+err.Error())
+	}
+	b.commandReply(source.dest)(fallback)
+}
+
+func (b *Bridge) handleCommand(t string, source commandSource) bool {
+	origin := source.dest
+	if origin == "" {
+		origin = b.acct.Owner
+		source.dest = origin
+	}
+	reply := b.commandReply(origin)
+	fail := b.commandFailure(origin)
 	name, arg := splitCommand(t)
 	if t == "&" {
 		name = "next"
@@ -1799,10 +1729,10 @@ func (b *Bridge) handleCommand(t string) bool {
 	}
 	switch name {
 	case "next":
-		b.handleNext(arg)
+		b.handleNext(arg, origin)
 	case "new":
 		if b.inbox != nil && len(b.inbox.protectedPending()) > 0 {
-			b.reply("/new: unresolved exact-target input retained; consume it in the original session before resetting")
+			reply("/new: unresolved exact-target input retained; consume it in the original session before resetting")
 			return true
 		}
 		if b.streaming() {
@@ -1813,24 +1743,31 @@ func (b *Bridge) handleCommand(t string) bool {
 		if err == nil && res.success() && res.Obj("data").Bool("cancelled") {
 			err = fmt.Errorf("session reset cancelled")
 		}
-		b.reportResult(err, res, "🆕 new session ready", "/new")
 		if err == nil && res.success() {
 			b.afterNewSession()
+			b.acknowledgeNew(source, "🆕 new session ready")
+		} else {
+			reportCommandResult(reply, fail, err, res, "", "/new")
 		}
 	case "compact":
 		res, err := b.rpc.Compact(b.ctx, arg)
-		b.reportResult(err, res, "🗜️ context compacted", "/compact")
+		reportCommandResult(reply, fail, err, res, "🗜️ context compacted", "/compact")
 	case "think":
 		res, err := b.rpc.SetThinkingLevel(b.ctx, arg)
-		b.reportResult(err, res, "🧠 thinking level: "+arg, "/think")
+		reportCommandResult(reply, fail, err, res, "🧠 thinking level: "+arg, "/think")
 	case "model":
-		b.handleModel(arg)
+		b.handleModel(arg, reply, fail)
 	case "models":
-		b.handleModels()
+		b.handleModels(reply, fail)
 	case "name":
-		b.handleName(arg)
+		if arg == "" && slices.Contains(b.acct.Rooms, origin) {
+			reply("The current session name will be sent privately to the owner.")
+			b.handleName(arg, b.reply, b.commandFailure(b.acct.Owner))
+		} else {
+			b.handleName(arg, reply, fail)
+		}
 	case "session":
-		b.handleSession()
+		b.handleSession(reply, fail, slices.Contains(b.acct.Rooms, origin))
 	case "abort", "stop":
 		// Drain the queue BEFORE aborting. `abort` alone leaves queued steers
 		// and follow-ups in the session, so pi starts a fresh run the moment
@@ -1845,7 +1782,7 @@ func (b *Bridge) handleCommand(t string) bool {
 		} else if dropped > 1 {
 			msg += fmt.Sprintf(" (%d queued messages dropped)", dropped)
 		}
-		b.reply(msg)
+		reply(msg)
 	case "interrupt":
 		// Bare "!": stop the current command/thinking WITHOUT flushing the
 		// queue. Only the abort RPC is sent — clear_queue is what drops
@@ -1854,14 +1791,26 @@ func (b *Bridge) handleCommand(t string) bool {
 		b.rpc.Abort()
 		b.settleLocally()
 		b.reactInterrupted()
+		reply("⛔ interrupted (queue kept)")
 	case "quit", "exit":
+		reply("Shutting down.")
 		b.shutdown("requested over chat")
-	case "dump":
-		b.dumpSession(arg)
-	case "dump-all", "dumpall":
-		b.dumpAllSessions(arg)
-	case "export":
-		b.handleExport(arg)
+	case "dump", "dump-all", "dumpall", "export":
+		// Neither the transcript nor its download URL can go to a room: a
+		// session may contain private DM history (zpm/beltino#56).
+		fileReply := fileCommandReply{private: b.reply}
+		if slices.Contains(b.acct.Rooms, origin) {
+			fileReply.room = reply
+			reply("Preparing the session file for private delivery to the owner…")
+		}
+		switch name {
+		case "dump":
+			b.dumpSession(arg, fileReply)
+		case "dump-all", "dumpall":
+			b.dumpAllSessions(arg, fileReply)
+		case "export":
+			b.handleExport(fileReply)
+		}
 	default:
 		return false
 	}
@@ -1885,12 +1834,24 @@ func (b *Bridge) afterNewSession() {
 // falls through to the agent, who picks the artifact to share based on
 // conversation context (the /share → always-naboo policy lives in the fleet's
 // beltino `share` skill, not in pi-msg).
-func (b *Bridge) handleExport(_ string) {
+type fileCommandReply struct {
+	private func(string)
+	room    func(string)
+}
+
+func (r fileCommandReply) failure(detail string) {
+	r.private(detail)
+	if r.room != nil {
+		r.room("No session file was sent. Details were sent privately to the owner.")
+	}
+}
+
+func (b *Bridge) handleExport(reply fileCommandReply) {
 	slug := fmt.Sprintf("%s-session-%s", b.acct.Name, time.Now().Format("20060102-150405"))
 	// Pi writes into a private directory; remove its artifact on every outcome.
 	dir, err := os.MkdirTemp("", "pi-msg-export-*")
 	if err != nil {
-		b.reply("⚠️ /export failed: " + err.Error())
+		reply.failure("⚠️ /export failed: " + err.Error())
 		return
 	}
 	defer os.RemoveAll(dir)
@@ -1898,28 +1859,28 @@ func (b *Bridge) handleExport(_ string) {
 	b.reply("📄 exporting session…")
 	res, err := b.rpc.ExportHTML(b.ctx, tmpHTML)
 	if err != nil {
-		b.reply("⚠️ /export failed: " + err.Error())
+		reply.failure("⚠️ /export failed: " + err.Error())
 		return
 	}
 	if !res.success() {
-		b.reply("⚠️ /export failed: " + res.errText())
+		reply.failure("⚠️ /export failed: " + res.errText())
 		return
 	}
-	b.sendSessionExport(slug+".html", tmpHTML)
+	b.sendSessionExport(slug+".html", tmpHTML, reply)
 }
 
 // Only native session exports receive the rendering-only visibility transform.
 // Generic rendered files and raw session dumps remain byte-for-byte unchanged.
-func (b *Bridge) sendSessionExport(name, path string) {
+func (b *Bridge) sendSessionExport(name, path string, reply fileCommandReply) {
 	content, err := os.ReadFile(path)
 	if err == nil {
 		content, err = visibleExportContext(content)
 	}
 	if err != nil {
-		b.reply("⚠️ /export failed: " + err.Error())
+		reply.failure("⚠️ /export failed: " + err.Error())
 		return
 	}
-	b.sendDumpFile(name, content)
+	b.sendDumpFile(name, content, reply)
 }
 
 // sendRenderedFile uploads a locally-rendered file to the owner via XEP-0363
@@ -1931,7 +1892,7 @@ func (b *Bridge) sendRenderedFile(name, path string) {
 		b.reply("⚠️ /export: rendered but could not read file: " + err.Error())
 		return
 	}
-	b.sendDumpFile(name, content)
+	b.sendDumpFile(name, content, fileCommandReply{private: b.reply})
 }
 
 // dumpSession sends the current session's transcript to the owner, straight
@@ -1939,28 +1900,28 @@ func (b *Bridge) sendRenderedFile(name, path string) {
 // then relays the file: verbatim JSONL by default, or a tab-separated table
 // (one record per row) when arg is "table" (or "pretty", its former name).
 // The upload always goes to the owner (never a room) — see sendDumpFile.
-func (b *Bridge) dumpSession(arg string) {
+func (b *Bridge) dumpSession(arg string, reply fileCommandReply) {
 	res, err := b.rpc.GetState(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /dump failed: " + err.Error())
+		reply.failure("⚠️ /dump failed: " + err.Error())
 		return
 	}
 	if !res.success() {
-		b.reply("⚠️ /dump failed: " + res.errText())
+		reply.failure("⚠️ /dump failed: " + res.errText())
 		return
 	}
 	path := res.Obj("data").Str("sessionFile")
 	if path == "" {
-		b.reply("⚠️ /dump: no session file (session persistence is disabled)")
+		reply.failure("⚠️ /dump: no session file (session persistence is disabled)")
 		return
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		b.reply("⚠️ /dump: cannot read session file: " + err.Error())
+		reply.failure("⚠️ /dump: cannot read session file: " + err.Error())
 		return
 	}
 	if len(raw) == 0 {
-		b.reply("📄 session is empty")
+		reply.failure("📄 session is empty")
 		return
 	}
 	// Dumps are transferred as an uploaded file (XEP-0363) rather than inline:
@@ -1979,7 +1940,7 @@ func (b *Bridge) dumpSession(arg string) {
 	} else {
 		b.reply(fmt.Sprintf("📄 raw session dump — %s (%d bytes) — uploading…", path, len(raw)))
 	}
-	b.sendDumpFile(name, content)
+	b.sendDumpFile(name, content, reply)
 }
 
 // uploadDumpFile performs the XEP-0363 upload for a session dump or export. It
@@ -1999,17 +1960,19 @@ var uploadDumpFile = func(x *XMPPBridge, to, path string) (string, error) {
 // only a diagnostic: HTML/JSONL can contain enormous individual lines, so an
 // inline fallback risks exceeding the server's stanza limit and disconnecting
 // the account.
-func (b *Bridge) sendDumpFile(name string, content []byte) {
+func (b *Bridge) sendDumpFile(name string, content []byte, reply fileCommandReply) {
 	p := filepath.Join(os.TempDir(), fmt.Sprintf("pi-msg-%s-%d-%s", b.acct.Name, time.Now().UnixNano(), name))
 	if err := os.WriteFile(p, content, 0o600); err != nil {
-		b.reply("⚠️ cannot write temp file: " + err.Error())
+		reply.failure("⚠️ cannot write temp file: " + err.Error())
 		return
 	}
 	dest := b.acct.Owner
 	go func() {
 		defer os.Remove(p)
 		if _, err := uploadDumpFile(b.xmpp, dest, p); err != nil {
-			b.reply(fmt.Sprintf("⚠️ file upload failed (%d bytes): %v. Not sending inline to avoid oversized XMPP stanzas; try a smaller export or share the file via a web link.", len(content), err))
+			reply.failure(fmt.Sprintf("⚠️ file upload failed (%d bytes): %v. Not sending inline to avoid oversized XMPP stanzas; try a smaller export or share the file via a web link.", len(content), err))
+		} else if reply.room != nil {
+			reply.room("Session file sent privately to the owner.")
 		}
 	}()
 }
@@ -2021,29 +1984,29 @@ func (b *Bridge) sendDumpFile(name string, content []byte) {
 // /dump (which reads just the live get_state session file), this spans all
 // past sessions so you can see the complete transcript, not just the current
 // working file.
-func (b *Bridge) dumpAllSessions(arg string) {
+func (b *Bridge) dumpAllSessions(arg string, reply fileCommandReply) {
 	res, err := b.rpc.GetState(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /dump-all failed: " + err.Error())
+		reply.failure("⚠️ /dump-all failed: " + err.Error())
 		return
 	}
 	if !res.success() {
-		b.reply("⚠️ /dump-all failed: " + res.errText())
+		reply.failure("⚠️ /dump-all failed: " + res.errText())
 		return
 	}
 	path := res.Obj("data").Str("sessionFile")
 	if path == "" {
-		b.reply("⚠️ /dump-all: no session (session persistence disabled)")
+		reply.failure("⚠️ /dump-all: no session (session persistence disabled)")
 		return
 	}
 	dir := filepath.Dir(path)
 	matches, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	if err != nil {
-		b.reply("⚠️ /dump-all: cannot list sessions: " + err.Error())
+		reply.failure("⚠️ /dump-all: cannot list sessions: " + err.Error())
 		return
 	}
 	if len(matches) == 0 {
-		b.reply("⚠️ /dump-all: no session files found in " + dir)
+		reply.failure("⚠️ /dump-all: no session files found in " + dir)
 		return
 	}
 	sort.Strings(matches) // filename embeds ISO start timestamp → chronological
@@ -2064,7 +2027,7 @@ func (b *Bridge) dumpAllSessions(arg string) {
 		}
 	}
 	if records == 0 {
-		b.reply("⚠️ /dump-all: no session records found")
+		reply.failure("⚠️ /dump-all: no session records found")
 		return
 	}
 	table := strings.EqualFold(strings.TrimSpace(arg), "table") || strings.EqualFold(strings.TrimSpace(arg), "pretty")
@@ -2075,7 +2038,7 @@ func (b *Bridge) dumpAllSessions(arg string) {
 		name = "session-" + b.acct.Name + "-all-table.tsv"
 	}
 	b.reply(fmt.Sprintf("📄 full session dump (%d files, %d records) — uploading…", len(matches), records))
-	b.sendDumpFile(name, content)
+	b.sendDumpFile(name, content, reply)
 }
 
 // prettyDump reformats a session's JSONL into a real TSV — one record per row
@@ -2360,11 +2323,11 @@ func (b *Bridge) roomsContract() string {
 	if len(b.acct.Rooms) == 0 {
 		return ""
 	}
-	ownerRouting := "Unnamed owner messages reach recent room participants, not other idle agents"
+	ownerRouting := "Unaddressed owner messages reach recent room participants, not other idle agents"
 	if b.acct.UntaggedOwnerToFree {
-		ownerRouting = "Unnamed owner messages may reach idle agents or recent room participants"
+		ownerRouting = "Unaddressed owner messages may reach idle agents or recent room participants"
 	}
-	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Address agents by bare name or @name; @all addresses all, @free idle agents. Mentions in quotations or code do not count. Messages addressed to other agents and unaddressed peer chatter are not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
+	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
 }
 
 func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice) string {
@@ -2433,7 +2396,7 @@ func (b *Bridge) seedContracts(sb *strings.Builder) {
 func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sender, reactID, reactTo string) {
 	switch n.kind {
 	case noticeOwnerBroadcast:
-		sb.WriteString("[pi-msg: room: The owner spoke to the room without naming anyone. The text is not in this prompt.\n")
+		sb.WriteString("[pi-msg: room: This owner message reached you via ordinary room routing. The text is not in this prompt.\n")
 	case noticeFreeBroadcast:
 		sb.WriteString("[pi-msg: room: The room's idle agents were summoned. The text is not in this prompt.\n")
 	case noticeReplyToOwn:
@@ -2457,95 +2420,112 @@ func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sen
 	fmt.Fprintf(sb, "Check message using read_messages(target=%q, limit=15).]", origin)
 }
 
-// matchTrigger reports whether body addresses the bot in room, and returns the
-// text to prompt with. Four forms are accepted:
-//
-//	"pi: …" / "pi, …"  at the start   → addressed; the prefix is stripped
-//	"… pi: …"          anywhere       → addressed; body kept intact
-//	"… @pi …"          anywhere       → addressed; body kept intact
-//	"… pi …"           anywhere       → addressed; body kept intact (bare mention)
-//
-// plus the room-wide handles (@everyone and friends, @free).
-//
-// Agents address each other mid-message far more often than at position 0, so
-// restricting to the leading form drops most handoffs on the floor (#21). The
-// colon form is honoured anywhere for the same reason.
-//
-// The bare mention (no sigil, no colon) was added in #106, when the ambient
-// buffer was removed: with no buffer, a missed address means the message does
-// not exist for the agent at all. It costs false positives — prose about an
-// agent ("beltino handed over to fox") now wakes that agent — which is the
-// deliberate trade for not losing handoffs, and why the old code restricted
-// inline matching to the colon form. Matching is word-boundary and excludes
-// code fences and quoted lines, so a pasted transcript cannot trigger an agent.
-//
-// This is the syntactic question — "does the body name us or the room?" — and it
-// deliberately does NOT apply the @free presence gate; classify does that, since
-// only it decides delivery. Callers asking whether a message reached us must go
-// through classify.
+// matchTrigger checks for a syntactic address without applying the @free
+// presence gate or considering reply metadata and participation (see classify).
 func (b *Bridge) matchTrigger(room, body string) (bool, string) {
-	if ok, stripped := b.matchTriggerExplicit(room, body); ok {
+	addr := parseRoomAddressing(body)
+	trig := b.acct.TriggerFor(room)
+	if targets, command := taggedRoomCommand(addr.body); command != "" && trig != "" &&
+		(targets.hasHandle(trig) || targets.hasAny(broadcastHandles) || targets.hasAny(freeHandles)) {
+		return true, command
+	}
+	if ok, stripped := addr.matchName(trig); ok {
 		return true, stripped
 	}
-	if b.acct.TriggerFor(room) == "" {
-		return false, ""
-	}
-	t := strings.TrimSpace(body)
-	scan := stripUnquoted(t)
-	if scan != "" && (containsBroadcast(scan) || containsFreeBroadcast(scan)) {
-		return true, t
+	if trig != "" && (addr.hasAny(broadcastHandles) || addr.hasAny(freeHandles)) {
+		return true, addr.body
 	}
 	return false, ""
 }
 
-// matchTriggerExplicit reports whether body addresses THIS agent by name — the
-// leading "trig:" / "trig," form, an "@trig" handle, or a bare mention — leaving
-// the room-wide handles to matchTrigger. classify needs the split because the two
-// are gated differently (#130): a name is aimed, so it is delivered whatever our
-// presence says, while @free reaches an away agent only.
-func (b *Bridge) matchTriggerExplicit(room, body string) (bool, string) {
-	return matchTriggerName(body, b.acct.TriggerFor(room))
+// roomAddressing is shared by inbound routing and the outbound wake guard.
+// The presence of any valid @handle makes the address list exclusive.
+// Otherwise a bare name adds a recipient without restricting other delivery.
+type roomAddressing struct {
+	body, scan string
+	handles    []string
 }
 
-// matchTriggerName is shared by inbound addressing and the outbound wake guard.
-func matchTriggerName(body, trig string) (bool, string) {
-	if trig == "" {
-		return false, ""
-	}
-	t := strings.TrimSpace(body)
-	// Leading form: strip the prefix so the agent sees only the instruction.
-	if len(t) > len(trig) && strings.EqualFold(t[:len(trig)], trig) {
-		switch t[len(trig)] {
-		case ':', ',':
-			return true, strings.TrimSpace(t[len(trig)+1:])
+func parseRoomAddressing(body string) roomAddressing {
+	body = strings.TrimSpace(body)
+	scan := userHostRe.ReplaceAllString(stripUnquoted(body), " ")
+	return roomAddressing{body: body, scan: scan, handles: handlesInScan(scan)}
+}
+
+func (a roomAddressing) hasHandle(name string) bool {
+	for _, h := range a.handles {
+		if strings.EqualFold(h, name) {
+			return true
 		}
 	}
-	// Inline forms: the address is part of the sentence, so the body is passed
-	// through unchanged — stripping would discard content.
-	scan := stripUnquoted(t)
-	if scan == "" {
+	return false
+}
+
+func (a roomAddressing) hasAny(names []string) bool {
+	for _, name := range names {
+		if a.hasHandle(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// taggedRoomCommand recognizes leading @handles and a single-line control.
+// Unknown commands and extra words after no-argument controls remain chat.
+func taggedRoomCommand(body string) (targets roomAddressing, command string) {
+	t := strings.TrimSpace(body)
+	if strings.ContainsAny(t, "\r\n") {
+		return targets, ""
+	}
+	for strings.HasPrefix(t, "@") {
+		i := strings.IndexFunc(t, unicode.IsSpace)
+		if i < 0 {
+			return targets, ""
+		}
+		token := strings.TrimRight(t[:i], ":,")
+		if tag := handleRe.FindString(token); tag == "" || tag != token {
+			return targets, ""
+		}
+		targets.handles = append(targets.handles, token[1:])
+		t = strings.TrimSpace(t[i:])
+	}
+	if len(targets.handles) == 0 || !(strings.HasPrefix(t, "/") || strings.HasPrefix(t, "!") || t == "&") {
+		return targets, ""
+	}
+	if t == "!" || t == "&" {
+		return targets, t
+	}
+	name, arg := splitCommand(t)
+	switch name {
+	case "compact", "think", "model", "name", "dump", "dump-all", "dumpall":
+		return targets, t
+	case "new", "next", "abort", "stop", "interrupt", "models", "session", "quit", "exit", "export":
+		if arg == "" {
+			return targets, t
+		}
+	}
+	return targets, ""
+}
+
+func (a roomAddressing) matchName(name string) (bool, string) {
+	if name == "" {
 		return false, ""
 	}
-	if containsAddress(scan, trig) || containsMention(scan, trig) {
-		return true, t
+	if len(a.handles) != 0 {
+		if a.hasHandle(name) {
+			return true, a.body
+		}
+		return false, ""
+	}
+	if len(a.body) > len(name) && strings.EqualFold(a.body[:len(name)], name) {
+		if c := a.body[len(name)]; c == ':' || c == ',' {
+			return true, strings.TrimSpace(a.body[len(name)+1:])
+		}
+	}
+	if containsMention(a.scan, name, "") {
+		return true, a.body
 	}
 	return false, ""
-}
-
-// broadcastsToAll reports whether body carries an unconditional room-wide handle
-// (@everyone / @all / @here): the form that reaches every agent in the room
-// whatever its presence.
-func broadcastsToAll(body string) bool {
-	scan := stripUnquoted(strings.TrimSpace(body))
-	return scan != "" && containsBroadcast(scan)
-}
-
-// freeOnlyBroadcast reports whether body's only claim on the room is @free: it
-// carries the tag and no unconditional broadcast. @all alongside @free wins, so
-// the presence gate never narrows the forcing function (#130).
-func freeOnlyBroadcast(body string) bool {
-	scan := stripUnquoted(strings.TrimSpace(body))
-	return scan != "" && containsFreeBroadcast(scan) && !containsBroadcast(scan)
 }
 
 // isAway reports whether our own presence has drifted to <show>away</show> — one
@@ -2622,31 +2602,16 @@ func (b *Bridge) hasRun() bool {
 	return b.ranSinceStart
 }
 
-// bareMention returns the trigger word when a bare mention is the ONLY reason
-// the body addresses this agent — no sigil, no colon, no broadcast. It exists to
-// count the false positives the bare-mention rule deliberately accepts (#106):
-// the issue asked for the matched word and the sender to be logged for a week so
-// the trade could be measured, and without it the rate is unknowable.
-func (b *Bridge) bareMention(room, body string) string {
-	trig := b.acct.TriggerFor(room)
-	if trig == "" {
+// bareMention identifies prose matches for the false-trigger log (#106).
+func (a roomAddressing) bareMention(name string) string {
+	if len(a.handles) != 0 || containsMention(a.scan, name, ":") {
 		return ""
 	}
-	t := strings.TrimSpace(body)
-	// The leading colon/comma form, or an explicit @handle anywhere, is a real
-	// address: not a bare-mention false positive.
-	if len(t) > len(trig) && strings.EqualFold(t[:len(trig)], trig) {
-		switch t[len(trig)] {
-		case ':', ',':
-			return ""
-		}
-	}
-	scan := stripUnquoted(t)
-	if scan == "" || containsAddress(scan, trig) || containsBroadcast(scan) {
+	if len(a.body) > len(name) && a.body[len(name)] == ',' && strings.EqualFold(a.body[:len(name)], name) {
 		return ""
 	}
-	if containsMention(scan, trig) {
-		return trig
+	if containsMention(a.scan, name, "") {
+		return name
 	}
 	return ""
 }
@@ -2672,85 +2637,14 @@ var broadcastHandles = []string{"everyone", "all", "here"}
 // wake a fleet that is mid-round.
 var freeHandles = []string{"free"}
 
-// containsBroadcast reports whether scan addresses the whole room via "@everyone"
-// / "@all" / "@here". The "@" sigil is required: "all" and "here" are ordinary
-// words, and matching them bare would trigger on half of normal prose.
-func containsBroadcast(scan string) bool { return containsSigilHandle(scan, broadcastHandles) }
-
-// containsFreeBroadcast reports whether scan summons the room's away agents via
-// "@free" (#130). Like the unconditional handles, the sigil is required — "free"
-// on its own is ordinary prose ("free to take this").
-func containsFreeBroadcast(scan string) bool { return containsSigilHandle(scan, freeHandles) }
-
-// containsSigilHandle reports whether scan carries "@<handle>" for one of handles.
-// The sigil is required, and the handle must end at a word boundary so
-// "@freely" and "@allocate" are not handles.
-func containsSigilHandle(scan string, handles []string) bool {
-	lower := strings.ToLower(scan)
-	for _, h := range handles {
-		for i := 0; ; {
-			j := strings.Index(lower[i:], "@"+h)
-			if j < 0 {
-				break
-			}
-			at := i + j
-			i = at + 1 + len(h)
-			// Reject "@everyones" / "@freely": the handle must end here.
-			if i < len(lower) && isWordByte(lower[i]) {
-				continue
-			}
-			return true
-		}
-	}
-	return false
+func mentionWord(r rune) bool {
+	return r == '_' || r == '-' || unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r)
 }
 
-// containsAddress reports whether scan addresses trig somewhere other than the
-// start, as "trig:" or "@trig". Matching is case-insensitive and requires a
-// word boundary before the trigger so "pilot:" does not match "pi".
-func containsAddress(scan, trig string) bool {
-	lower := strings.ToLower(scan)
-	lt := strings.ToLower(trig)
-	for i := 0; ; {
-		j := strings.Index(lower[i:], lt)
-		if j < 0 {
-			return false
-		}
-		at := i + j
-		i = at + len(lt)
-		// Require a non-word character before the trigger, or an "@" sigil.
-		var prev byte
-		if at > 0 {
-			prev = lower[at-1]
-		}
-		if at > 0 && prev != '@' && isWordByte(prev) {
-			continue
-		}
-		if i >= len(lower) {
-			continue
-		}
-		if lower[i] == ':' || prev == '@' {
-			return true
-		}
-	}
-}
-
-func isWordByte(c byte) bool {
-	return c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-// containsMention reports whether scan names the trigger as a standalone word,
-// with no "@" sigil and no trailing ":" required. That is the form the older
-// containsAddress deliberately ignored, and it is the whole point of #106:
-// "ask peppy", "peppy should own this" and "beltino handed over to fox" are
-// addressed messages in every sense that matters, and with the ambient buffer
-// gone nothing else would catch them.
-//
-// Word boundaries are enforced on both sides, so "peppy" does not match inside
-// "peppytest" and "pi" does not match inside "api". scan is expected to have
-// had code fences and quoted lines removed (see stripUnquoted) — a pasted
-// transcript must not address anyone.
-func containsMention(scan, trig string) bool {
+// containsMention reports whether the filtered scan contains a standalone bare
+// name. If punctuation is nonempty, the name must be immediately followed by
+// one of those punctuation characters (e.g. a directed "pi:" in a reply).
+func containsMention(scan, trig, punctuation string) bool {
 	lower := strings.ToLower(scan)
 	lt := strings.ToLower(trig)
 	if lt == "" {
@@ -2763,17 +2657,14 @@ func containsMention(scan, trig string) bool {
 		}
 		at := i + j
 		i = at + len(lt)
-		// Word boundary before: start of string, or a non-word character.
-		if at > 0 && isWordByte(lower[at-1]) {
+		prev, _ := utf8.DecodeLastRuneInString(lower[:at])
+		next, _ := utf8.DecodeRuneInString(lower[i:])
+		if mentionWord(prev) || prev == '@' || mentionWord(next) || next == '@' {
 			continue
 		}
-		// Word boundary after: end of string, or a non-word character. This is
-		// what keeps "peppy" out of "peppytest" while still matching "peppy,"
-		// and "peppy.".
-		if i < len(lower) && isWordByte(lower[i]) {
-			continue
+		if punctuation == "" || (i < len(lower) && strings.IndexByte(punctuation, lower[i]) >= 0) {
+			return true
 		}
-		return true
 	}
 }
 
@@ -2804,32 +2695,47 @@ func stripUnquoted(t string) string {
 //
 // Only BALANCED pairs are removed: an unmatched backtick is left as literal text
 // so a typo cannot silently swallow a real mention later in the same line.
+var backtickRunRe = regexp.MustCompile("`+")
+
 func stripCodeSpans(line string) string {
-	first := strings.IndexByte(line, '`')
-	if first < 0 {
+	if !strings.ContainsRune(line, '`') {
 		return line
 	}
-	var sb strings.Builder
-	rest := line
-	for {
-		i := strings.IndexByte(rest, '`')
-		if i < 0 {
-			break
-		}
-		j := strings.IndexByte(rest[i+1:], '`')
-		if j < 0 {
-			break // unbalanced: keep the remainder verbatim
-		}
-		sb.WriteString(rest[:i])
-		rest = rest[i+j+2:]
+	runs := backtickRunRe.FindAllStringIndex(line, -1)
+	// Markdown requires opening and closing runs to have the same length.
+	// Index the next run of each length so unmatched runs stay literal.
+	closing := make([]int, len(runs))
+	byLength := make(map[int]int)
+	for i := len(runs) - 1; i >= 0; i-- {
+		n := runs[i][1] - runs[i][0]
+		closing[i] = byLength[n] // 0 means none; a closer is never the first run
+		byLength[n] = i
 	}
-	sb.WriteString(rest)
+	var sb strings.Builder
+	start := 0
+	for i := 0; i < len(runs); i++ {
+		if j := closing[i]; j != 0 {
+			sb.WriteString(line[start:runs[i][0]])
+			sb.WriteByte(' ')
+			start = runs[j][1]
+			i = j
+		}
+	}
+	sb.WriteString(line[start:])
 	return sb.String()
 }
 
-// handleRe matches an "@handle" mention. A trailing "." or "@" is excluded so
-// bare JIDs and email addresses in the body aren't mistaken for mentions.
-var handleRe = regexp.MustCompile(`@([A-Za-z0-9_-]+)`)
+// Mask user@host tokens (including bare hostnames and common JID resources)
+// before scanning either form of mention. Neither side is an agent address.
+const handlePart = `[\pL\pN\pM_-]+`
+const handleName = handlePart + `(?:\.` + handlePart + `)*`
+
+const localPartChar = `[\pL\pN\pM_.!#$%&'*+/=?^{}|~\x60-]`
+
+// Require at least one letter, digit or underscore before @ so punctuation
+// alone (e.g. Markdown's **@name**) isn't masked as a user.
+var userHostRe = regexp.MustCompile(localPartChar + `*[\pL\pN_]` + localPartChar + `*@` + handleName + `(?:/[\pL\pN\pM_.%/+~:-]+)?`)
+var handleRe = regexp.MustCompile(`@(` + handleName + `)`)
 
 // unknownHandles returns the "@name" mentions in body that match no current
 // occupant of room, alongside the handles that would have worked. Both are
@@ -2841,21 +2747,15 @@ func (b *Bridge) unknownHandles(room, body string) (unknown, valid []string) {
 	return unknown, valid
 }
 
-// mentionsIn returns the "@handle" names appearing in body, in order, with the
-// "@" sigil dropped. A trailing "." or "@" disqualifies one: "@foo.bar" and
-// "@foo@bar" are domains and JID fragments, not mentions.
-//
-// The scan runs on stripUnquoted(body) — a fenced block, a quoted line or an
-// inline `code` span addresses nobody — and the names are sliced from THAT
-// string, never from body. Stripping shortens the text, so indices taken from
-// the scan and applied to body slice the wrong characters: a mention written
-// after a code span came back as a garbled name that matched no occupant, and
-// the sender was warned about a handle it never typed.
-func mentionsIn(body string) []string {
-	scan := stripUnquoted(body)
+// mentionsIn returns explicit tags for the sender-side handle diagnostics.
+func mentionsIn(body string) []string { return parseRoomAddressing(body).handles }
+
+func handlesInScan(scan string) []string {
 	var names []string
 	for _, m := range handleRe.FindAllStringSubmatchIndex(scan, -1) {
-		if m[3] < len(scan) && (scan[m[3]] == '.' || scan[m[3]] == '@') {
+		prev, _ := utf8.DecodeLastRuneInString(scan[:m[0]])
+		next, _ := utf8.DecodeRuneInString(scan[m[3]:])
+		if mentionWord(prev) || prev == '@' || next == '@' {
 			continue
 		}
 		names = append(names, scan[m[2]:m[3]])
@@ -3027,47 +2927,25 @@ func (b *Bridge) addressesRoom(room, body string) bool {
 	if len(occupants) == 0 {
 		return true
 	}
-	scan := stripUnquoted(body)
-	if strings.TrimSpace(scan) == "" {
-		// Everything was quoted, fenced or inline code: it addresses nobody.
-		return false
-	}
+	addr := parseRoomAddressing(body)
 	me := b.xmpp.ownNick(room)
 	if me == "" {
 		me = b.acct.Nick
 	}
-	// Handles answer "@x" mentions; bare answers a plain name. They differ by
-	// the broadcast words: "@everyone" is an address, but the bare word
-	// "everyone" — "that's all from me", "we're all here" — is ordinary prose
-	// and must not read as one.
-	handles := map[string]struct{}{}
-	bare := map[string]struct{}{}
+	if addr.hasAny(broadcastHandles) || addr.hasAny(freeHandles) {
+		return true
+	}
 	for _, n := range occupants {
-		if me != "" && strings.EqualFold(n, me) {
+		if strings.EqualFold(n, me) {
 			continue // our own nick is never an address we can use
 		}
-		handles[strings.ToLower(n)] = struct{}{}
-		bare[strings.ToLower(n)] = struct{}{}
+		if named, _ := addr.matchName(n); named {
+			return true
+		}
 	}
 	if i := strings.IndexByte(b.acct.Owner, '@'); i > 0 {
-		handles[strings.ToLower(b.acct.Owner[:i])] = struct{}{}
-		bare[strings.ToLower(b.acct.Owner[:i])] = struct{}{}
-	}
-	for _, h := range broadcastHandles {
-		handles[h] = struct{}{}
-	}
-	for _, h := range freeHandles {
-		handles[h] = struct{}{}
-	}
-	for _, name := range mentionsIn(body) {
-		if _, ok := handles[strings.ToLower(name)]; ok {
-			return true
-		}
-	}
-	for name := range bare {
-		if containsMention(scan, name) {
-			return true
-		}
+		named, _ := addr.matchName(b.acct.Owner[:i])
+		return named
 	}
 	return false
 }
@@ -3121,9 +2999,36 @@ func (b *Bridge) warnUntaggedRoomReply(room, body string) {
 // ambient buffer removed (#106): unaddressed room messages are dropped at
 // dispatch instead of being held for a later turn. See handleRoom.
 
-// reply sends a bridge-generated notice (banner, command results, shutdown,
-// errors) to the owner's 1:1 — the primary channel. Agent-authored text is
-// private unless it is sent through an explicit messaging tool.
+// commandReply binds a reply to the authenticated command's conversation, not
+// the prior or next turn. An unavailable room never falls back to a DM.
+func (b *Bridge) commandReply(origin string) func(string) {
+	return func(text string) {
+		if b.xmpp == nil || strings.TrimSpace(text) == "" {
+			return
+		}
+		if slices.Contains(b.acct.Rooms, origin) {
+			b.xmpp.SendRoomTo(origin, text)
+		} else if origin == b.acct.Owner {
+			b.reply(text)
+		}
+	}
+}
+
+// commandFailure keeps raw RPC/OS diagnostics private. A public result
+// reports the failed command without echoing details from the active session.
+func (b *Bridge) commandFailure(origin string) func(string, string) {
+	reply := b.commandReply(origin)
+	inRoom := slices.Contains(b.acct.Rooms, origin)
+	return func(cmd, detail string) {
+		if inRoom {
+			reply("⚠️ " + cmd + " failed. See the owner DM for details.")
+		}
+		b.reply("⚠️ " + cmd + " failed: " + detail)
+	}
+}
+
+// reply sends private bridge notices to the owner's 1:1. Owner command
+// results use their captured conversation instead (except private uploads).
 func (b *Bridge) reply(text string) {
 	if strings.TrimSpace(text) == "" {
 		return
@@ -3406,38 +3311,38 @@ func (b *Bridge) fireSendRecovery() bool {
 	return b.promptSynthetic("[pi-msg: recovery: No chat message was sent during the last run. Final assistant text is internal and was not delivered. If a reply is needed, call send_message(to, text, reply_to?) now; use a separate call for each message. The tool result will confirm whether each message was sent.]")
 }
 
-func (b *Bridge) handleModel(arg string) {
+func (b *Bridge) handleModel(arg string, reply func(string), fail func(string, string)) {
 	if arg == "" {
-		b.reply("usage: /model <provider/id> or /model <search>")
+		reply("usage: /model <provider/id> or /model <search>")
 		return
 	}
 	if strings.Contains(arg, "/") {
 		provider, rest, _ := strings.Cut(arg, "/")
 		res, err := b.rpc.SetModel(b.ctx, provider, rest)
-		b.reportResult(err, res, "🤖 model set: "+arg, "/model")
+		reportCommandResult(reply, fail, err, res, "🤖 model set: "+arg, "/model")
 		return
 	}
 	// Fuzzy: fetch models and match by substring.
 	res, err := b.rpc.GetAvailableModels(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /model failed: " + err.Error())
+		fail("/model", err.Error())
 		return
 	}
 	provider, id, ok := matchModel(res, arg)
 	if !ok {
-		b.reply(fmt.Sprintf("no model matches %q. Try /model provider/id.", arg))
+		reply(fmt.Sprintf("no model matches %q. Try /model provider/id.", arg))
 		return
 	}
 	set, err := b.rpc.SetModel(b.ctx, provider, id)
-	b.reportResult(err, set, fmt.Sprintf("🤖 model set: %s/%s", provider, id), "/model")
+	reportCommandResult(reply, fail, err, set, fmt.Sprintf("🤖 model set: %s/%s", provider, id), "/model")
 }
 
 // handleModels lists every model pi can select, straight from
 // get_available_models — no LLM turn. The current model is marked.
-func (b *Bridge) handleModels() {
+func (b *Bridge) handleModels(reply func(string), fail func(string, string)) {
 	res, err := b.rpc.GetState(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /models failed: " + err.Error())
+		fail("/models", err.Error())
 		return
 	}
 	cur := ""
@@ -3448,16 +3353,16 @@ func (b *Bridge) handleModels() {
 	}
 	res, err = b.rpc.GetAvailableModels(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /models failed: " + err.Error())
+		fail("/models", err.Error())
 		return
 	}
 	if !res.success() {
-		b.reply("⚠️ /models failed: " + res.errText())
+		fail("/models", res.errText())
 		return
 	}
 	models, _ := res.Obj("data")["models"].([]any)
 	if len(models) == 0 {
-		b.reply("🤖 no models available")
+		reply("🤖 no models available")
 		return
 	}
 	lines := []string{fmt.Sprintf("🤖 %d models (▶ current):", len(models))}
@@ -3477,49 +3382,49 @@ func (b *Bridge) handleModels() {
 		}
 		lines = append(lines, line)
 	}
-	b.reply(strings.Join(lines, "\n"))
+	reply(strings.Join(lines, "\n"))
 }
 
 // handleName shows the session display name, or sets it when an arg is given.
-func (b *Bridge) handleName(arg string) {
+func (b *Bridge) handleName(arg string, reply func(string), fail func(string, string)) {
 	if arg == "" {
 		res, err := b.rpc.GetState(b.ctx)
 		if err != nil {
-			b.reply("⚠️ /name failed: " + err.Error())
+			fail("/name", err.Error())
 			return
 		}
 		if !res.success() {
-			b.reply("⚠️ /name failed: " + res.errText())
+			fail("/name", res.errText())
 			return
 		}
 		d := res.Obj("data")
 		name := orUnknown(d.Str("sessionName"))
-		b.reply("🏷️ session name: " + name)
+		reply("🏷️ session name: " + name)
 		return
 	}
 	res, err := b.rpc.SetSessionName(b.ctx, arg)
-	b.reportResult(err, res, "🏷️ session name set: "+arg, "/name")
+	reportCommandResult(reply, fail, err, res, "🏷️ session name set: "+arg, "/name")
 }
 
 // handleSession reports the current session's id, file, message counts, token
 // usage and cost straight from get_session_stats — no LLM turn.
-func (b *Bridge) handleSession() {
+func (b *Bridge) handleSession(reply func(string), fail func(string, string), inRoom bool) {
 	res, err := b.rpc.GetSessionStats(b.ctx)
 	if err != nil {
-		b.reply("⚠️ /session failed: " + err.Error())
+		fail("/session", err.Error())
 		return
 	}
 	if !res.success() {
-		b.reply("⚠️ /session failed: " + res.errText())
+		fail("/session", res.errText())
 		return
 	}
 	data := res.Obj("data")
 	if data == nil {
-		b.reply("⚠️ /session: no stats data")
+		reply("⚠️ /session: no stats data")
 		return
 	}
 	lines := []string{"📊 session " + orUnknown(data.Str("sessionId"))}
-	if f := data.Str("sessionFile"); f != "" {
+	if f := data.Str("sessionFile"); f != "" && !inRoom {
 		lines = append(lines, "file: "+f)
 	}
 	lines = append(lines, fmt.Sprintf(
@@ -3541,7 +3446,7 @@ func (b *Bridge) handleSession() {
 		lines = append(lines, fmt.Sprintf("context: %.1f%% (%s / %s tokens)", cu.F64("percent"),
 			commaInt(int64(cu.F64("tokens"))), commaInt(int64(cu.F64("contextWindow")))))
 	}
-	b.reply(strings.Join(lines, "\n"))
+	reply(strings.Join(lines, "\n"))
 }
 
 // commaInt formats n with thousands separators.
@@ -3560,17 +3465,15 @@ func commaInt(n int64) string {
 	return b.String()
 }
 
-// reportResult sends okMsg on success, or a formatted failure for command cmd.
-func (b *Bridge) reportResult(err error, res Event, okMsg, cmd string) {
+// reportCommandResult sends okMsg on success, or a formatted failure for cmd.
+func reportCommandResult(reply func(string), fail func(string, string), err error, res Event, okMsg, cmd string) {
 	if err != nil {
-		b.reply(fmt.Sprintf("⚠️ %s failed: %s", cmd, err.Error()))
-		return
+		fail(cmd, err.Error())
+	} else if res.success() {
+		reply(okMsg)
+	} else {
+		fail(cmd, res.errText())
 	}
-	if res.success() {
-		b.reply(okMsg)
-		return
-	}
-	b.reply(fmt.Sprintf("⚠️ %s failed: %s", cmd, res.errText()))
 }
 
 // reportCreditIfWatched reports the OpenRouter credit after /new, but only
@@ -4756,7 +4659,8 @@ func (b *Bridge) recoveredRoomAuthor(m InboundMessage) InboundMessage {
 	}
 	_, body := b.matchTrigger(m.Room, m.Body)
 	text := strings.TrimSpace(body)
-	if m.ReplyToID != "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") || text == "&" {
+	_, tagged := taggedRoomCommand(m.Body)
+	if tagged != "" || m.ReplyToID != "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") || text == "&" {
 		m.RealJID = m.OriginJID
 		m.FromOwner = m.OriginJID != "" && m.OriginJID == bareJid(b.acct.Owner)
 	}
@@ -4826,8 +4730,21 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 		}
 		if m.Direct {
 			b.captureAutoInbound(m)
-		} else if action, _, _ := b.classify(m); action != actionNotOurs {
-			b.captureAutoInbound(m)
+		} else {
+			action, _, _ := b.classify(m)
+			if _, tagged := taggedRoomCommand(m.Body); m.FromOwner && tagged != "" {
+				// As for live delivery, do not hold an off-target control at a
+				// /next boundary. Preserve the pre-activity @free verdict.
+				if action == actionNotOurs {
+					b.xmpp.markSeen(stanzaDeliveryKey(m.Room, m.ID))
+					b.noteInboundHandled()
+					continue
+				}
+				m.Addressed = true
+			}
+			if action != actionNotOurs {
+				b.captureAutoInbound(m)
+			}
 		}
 		b.autoActivity()
 		b.xmpp.markSeen(stanzaDeliveryKey(m.Room, m.ID))
@@ -4839,7 +4756,7 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 			continue
 		}
 		if m.Direct {
-			b.handleCanonical(m.Body, "", b.acct.Owner, "", m.From, m.ID, b.replyContext(m), nil, m.Markable)
+			b.handleCanonical(m.Body, m)
 		} else {
 			b.handleRoom(m)
 		}
@@ -4915,7 +4832,7 @@ func (b *Bridge) deliverInbox(e inboxEntry) {
 	}
 	m.Body = strings.TrimSpace(m.Body) + "\n\n" + inboxNote
 	if m.Direct {
-		b.handleCanonical(m.Body, "", b.acct.Owner, "", m.From, m.ID, b.replyContext(m), nil, m.Markable)
+		b.handleCanonical(m.Body, m)
 		return
 	}
 	b.handleRoom(m)
