@@ -177,10 +177,13 @@ if nobody qualifies, no agent receives the message. Explicit `@free` and
 known stanza counts as a direct tag of that agent, including replies to
 `send_file` messages. The sender's stanza ID or a room-assigned XEP-0359 ID
 can identify the parent in the same room. No recent participation or idle
-state is needed. A reply to a known peer stanza does not fan out through
-ordinary owner routing, but explicit tags or (if none are present) bare names
-can add recipients. Unknown reply IDs follow ordinary room routing. Peer messages that do
-not address an agent are not visible to it. The durable inbox preserves the
+state is needed. On a cache miss with MAM enabled, pi-msg checks up to 500
+recent same-room archive entries within a short deadline. It verifies the
+parent using a room-scoped XEP-0421 occupant ID or retained author evidence,
+not the current nickname. A threaded reply does not fan out through ordinary
+owner routing, even if the parent is unknown or is the owner's own message.
+Explicit tags or (without explicit tags) bare names can still add recipients.
+Peer messages not addressing an agent are not visible to it. The durable inbox preserves the
 original addressed verdict across restarts. Addressed peer handoffs have no
 consecutive-turn limit and do not
 require an intervening owner message. Own-echo filtering still applies.

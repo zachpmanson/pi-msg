@@ -1453,10 +1453,10 @@ func (b *Bridge) classify(m InboundMessage) (roomAction, string, string) {
 	if len(addr.handles) != 0 || !m.FromOwner {
 		return actionNotOurs, m.Body, ""
 	}
-	if b.xmpp != nil {
-		if parent, ok := b.xmpp.lookupRoomReply(m.Room, m.ReplyToID); ok && !parent.Self && !parent.Owner {
-			return actionNotOurs, m.Body, ""
-		}
+	// A threaded reply is not an unaddressed owner broadcast. The parent
+	// and body addressing were checked above, even when the parent is unknown.
+	if m.ReplyToID != "" {
+		return actionNotOurs, m.Body, ""
 	}
 	if b.participated(m.Room) || (b.acct.UntaggedOwnerToFree && b.freeForSummons()) {
 		return action, m.Body, ""
@@ -4725,6 +4725,9 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 			continue
 		}
 		m = b.recoveredRoomAuthor(m)
+		if m.Room != "" && m.ReplyToID != "" && b.acct.MAM {
+			b.xmpp.resolveArchivedRoomReply(b.ctx, m.Room, m.ReplyToID, m.ReplyToJID)
+		}
 		if m.Direct {
 			b.captureAutoInbound(m)
 		} else {
