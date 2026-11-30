@@ -359,11 +359,13 @@ type XMPPBridge struct {
 	onReplyMessage func(InboundMessage)
 	logf           func(level, msg string)
 
-	mu       sync.Mutex
-	session  *xmpp.Session
-	online   bool
-	show     string // presence <show>: "" (available) or "dnd"/"away"/… (availability axis)
-	presence string // presence <status> free text (activity axis)
+	mu             sync.Mutex
+	session        *xmpp.Session
+	online         bool
+	show           string     // presence <show>: "" (available) or "dnd"/"away"/… (availability axis)
+	presence       string     // presence <status> free text (activity axis)
+	presenceSendMu sync.Mutex // keep competing presence writes ordered
+	recovering     int        // number of messages in active recovery batches, guarded by mu
 	// idleSince is the XEP-0319 timestamp of the agent's last interaction,
 	// stamped by the bridge (SetIdleSince); zero means currently active. It is
 	// attached to every presence announcement until it changes.
@@ -541,7 +543,6 @@ func (b *XMPPBridge) serve(ctx context.Context, onConnected func()) error {
 	// stale idle label from a previous session — unless we are genuinely away,
 	// which is a fact about the agent rather than about this socket (#130).
 	b.show, b.presence = reconnectPresence(b.show, b.presence, b.startStatus)
-	show, status := b.show, b.presence
 	// Reset occupant state for this fresh connection; a re-join repopulates it.
 	b.occupants = make(map[string]map[string]string)
 	b.selfNick = make(map[string]string)
@@ -551,7 +552,7 @@ func (b *XMPPBridge) serve(ctx context.Context, onConnected func()) error {
 
 	// Announce presence so the server routes messages to this resource and the
 	// owner's roster shows the bot online.
-	if err := b.encodePresence(show, status); err != nil {
+	if err := b.encodePresence(); err != nil {
 		b.setOffline()
 		return fmt.Errorf("presence: %w", err)
 	}
@@ -1724,16 +1725,38 @@ func (b *XMPPBridge) SetPresence(show, status string) {
 		b.mu.Unlock()
 		return // unchanged; skip the stanza
 	}
+	// During recovery, changing the underlying label alone is not visible.
+	changed := b.show != show || b.recovering == 0
 	b.show = show
 	b.presence = status
 	online := b.online
 	b.mu.Unlock()
-	if !online {
-		return
+	if online && changed {
+		b.announcePresence()
 	}
-	if err := b.encodePresence(show, status); err != nil {
+}
+
+func (b *XMPPBridge) announcePresence() {
+	if err := b.encodePresence(); err != nil {
 		b.log("warning", "presence failed: "+err.Error())
 	}
+}
+
+// beginRecoveryPresence overlays the activity label without changing the
+// availability used for routing. Its cleanup reveals the latest normal label,
+// rather than restoring a snapshot that could overwrite a new turn's state.
+func (b *XMPPBridge) beginRecoveryPresence(count int) func() {
+	adjust := func(delta int) {
+		b.mu.Lock()
+		b.recovering += delta
+		online := b.online
+		b.mu.Unlock()
+		if online {
+			b.announcePresence()
+		}
+	}
+	adjust(count)
+	return func() { adjust(-count) }
 }
 
 // SetIdleSince records when the agent last interacted (XEP-0319); pass the
@@ -2268,11 +2291,14 @@ func (b *XMPPBridge) avatarUpdate() *vcardXUpdate {
 // presence to room@service/nick). Without the directed copies a room roster
 // keeps showing whatever state was current at join time, forever, while the
 // owner's 1:1 tracks every change.
-func (b *XMPPBridge) encodePresence(show, status string) error {
+func (b *XMPPBridge) encodePresence() error {
+	b.presenceSendMu.Lock()
+	defer b.presenceSendMu.Unlock()
 	session := b.currentSession()
 	if session == nil {
 		return fmt.Errorf("not online")
 	}
+	show, status := b.currentPresence()
 	// Broadcast first: the owner's 1:1 is the primary channel, so it should not
 	// be delayed behind per-room stanzas if one of them is slow.
 	err := b.encodePresenceTo(session, "", show, status)
@@ -2300,8 +2326,9 @@ func (b *XMPPBridge) encodePresence(show, status string) error {
 // in a room, and the owner silently stops being recognised. Gating on 110 makes
 // that sequence impossible.
 //
-// Between joinRoom and the 110 echo, room presence is skipped; joinRoom carries
-// the current show/status itself, so no state is lost in that window.
+// Between joinRoom and the 110 echo, room presence is skipped. joinRoom
+// carries the normal show/status, never a transient recovery label whose
+// clearing update could otherwise be skipped in that window.
 func (b *XMPPBridge) presenceTargets() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -2321,6 +2348,12 @@ func (b *XMPPBridge) presenceTargets() []string {
 func (b *XMPPBridge) currentPresence() (show, status string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.recovering == 1 {
+		return b.show, "Back online, catching up on 1 message"
+	}
+	if b.recovering > 1 {
+		return b.show, fmt.Sprintf("Back online, catching up on %d messages", b.recovering)
+	}
 	return b.show, b.presence
 }
 
@@ -2615,15 +2648,19 @@ func domainOf(j string) string {
 // joinRoom sends MUC join presence to room/nick, suppressing history replay
 // (maxstanzas=0) so past room chatter isn't reprocessed as new ambient.
 func (b *XMPPBridge) joinRoom(room string) error {
+	b.presenceSendMu.Lock()
+	defer b.presenceSendMu.Unlock()
 	session := b.currentSession()
 	if session == nil {
 		return fmt.Errorf("not online")
 	}
 	occupant := room + "/" + b.acct.Nick
-	// Carry <show> as well as <status>, so an agent that joins mid-run appears
-	// busy in the room rather than idle. Read both under the lock; they are
-	// mutated from the bridge's goroutine via SetPresence.
-	show, status := b.currentPresence()
+	// Carry normal activity and availability. Until status 110 confirms the
+	// join, this room cannot receive presence updates, so don't put a transient
+	// recovery label in the join that might never get cleared.
+	b.mu.Lock()
+	show, status := b.show, b.presence
+	b.mu.Unlock()
 	join := struct {
 		XMLName xml.Name `xml:"presence"`
 		To      string   `xml:"to,attr"`

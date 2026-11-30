@@ -4668,9 +4668,8 @@ func (b *Bridge) recoveredRoomAuthor(m InboundMessage) InboundMessage {
 }
 
 // deliverRecovered hands a recovered backlog to the resumed session in one
-// chronological block: a catch-up banner first, then each buffered/archived
-// message through the normal canonical/room path, then any unacknowledged inbox
-// entries.
+// chronological block: buffered/archived messages through the normal path, then
+// unacknowledged inbox entries. A temporary presence label covers the handoff.
 //
 // Three properties matter (#94): messages that already arrived live are skipped
 // by stanza id; each recovered id is recorded as seen so a later backfill does
@@ -4708,18 +4707,8 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 	if total == 0 || b.ctx.Err() != nil {
 		return
 	}
-	banner := fmt.Sprintf("Back online, catching up on %d messages", total)
-	b.next.mu.Lock()
-	pendingDest := ""
-	if r := b.next.record; r != nil {
-		pendingDest = r.Destination
-	}
-	b.next.mu.Unlock()
-	if pendingDest != "" {
-		b.sendReconcileNotice(pendingDest, banner)
-	} else {
-		b.reply(banner)
-	}
+	endPresence := b.xmpp.beginRecoveryPresence(total)
+	defer endPresence()
 	for _, m := range fresh {
 		if m.Own || (m.Direct && b.acct.JID != "" && bareJid(m.From) == bareJid(b.acct.JID)) {
 			continue
@@ -4767,7 +4756,7 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 }
 
 // replayInbound blocks until the replay windows closes, then hands any buffered
-// swap-window messages to the resumed session (banner first), followed by a
+// swap-window messages to the resumed session, followed by a
 // deferred proactive volunteer turn. Runs on its own goroutine; the drain
 // itself is bounded by the grace period and ctx.
 func (b *Bridge) replayInbound(mam bool) {

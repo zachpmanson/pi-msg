@@ -223,6 +223,11 @@ in the archive and can be inspected on demand.
 
 ## Delivery accounting and recovery
 
+During restart recovery, a nonempty backlog handoff briefly shows `Back online,
+catching up on N messages` in XMPP presence, not as a chat message. The status
+returns to the current activity when handoff finishes; availability and message
+admission still follow their usual rules.
+
 Only successful `send_message` calls count as outbound replies; `send_file` does
 not suppress recovery. Runs that take multiple inbound messages but send fewer
 replies receive one internal hint with

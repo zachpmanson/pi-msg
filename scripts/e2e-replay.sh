@@ -2,10 +2,9 @@
 # e2e-replay.sh — end-to-end test for pi-msg#18 (restart-gap inbound replay).
 #
 # The supported recovery path is the OWNER 1:1: when a bridge is down, a DM is
-# held by the server's offline store; on resume the swap-window replay handfs it
-# to the resumed session and emits the deterministic banner
-#     "Back online, catching up on N messages"
-# (only fired when DrainReplay returns >=1 recovered message).
+# held by the server's offline store; on resume the swap-window replay hands it
+# to the resumed session. The temporary catch-up presence is covered by the Go
+# transport test; the message-only listener here checks there is no catch-up DM.
 #
 # Test strategy: STOP the bridge for a real, controllable offline window (GAP_S),
 # inject probes while it is truly down, then START it and assert the resumed
@@ -15,8 +14,7 @@
 # Known limitation (documented, not a feature guarantee): MUC room messages sent
 # while the bridge is down are NOT recovered — joinRoom joins the room with
 # maxstanzas=0 (history suppressed), so the delayed-room buffer has nothing to
-# collect. We assert the OPPOSITE (no banner) for a gap room message so the
-# limitation is pinned without a red suite.
+# collect. Use this optional check only with archive backfill disabled.
 #
 # Requires:
 #   - A throwaway bridge persona (created by beltino, patched to owner=e2e-test
@@ -48,7 +46,7 @@ MSG_BIN="${MSG_BIN:-$MSG_DIR/msg}"
 CONFIG="${PI_MSG_CONFIG:-$HOME/.config/pi-msg/config.json}"
 
 GAP_S="${GAP_S:-6}"            # how long the bridge stays stopped (offline window)
-GRACE_S="${GRACE_S:-30}"        # wait AFTER re-online for replay banner + LLM replies
+GRACE_S="${GRACE_S:-30}"        # wait AFTER re-online for replay and LLM replies
 POLL_STEP="${POLL_STEP:-0.25}"  # poll cadence for offline/reconnect detection
 RESTART_TIMEOUT="${RESTART_TIMEOUT:-20}"
 
@@ -97,7 +95,10 @@ newlines() { # print lines added to inbox since the given marker (line count)
 contains() { grep -q "$1" <<<"$2"; }
 # bridge_lines filters inbox JSONL down to bridge-authored lines (the bot JID in
 # the from field: bare 1:1 ${BRIDGE}@… or its MUC nick …/${BRIDGE}).
-bridge_lines() { grep -E '"from":"[^"]*${BRIDGE}@' <<< "$1"; }
+bridge_lines() {
+  jq -c --arg jid "$BRIDGE_JID" --arg occupant "$ROOM/$BRIDGE" \
+    'select(.from == $occupant or ((.from // "") | split("/")[0]) == $jid)' <<< "$1"
+}
 # has_bridge_line asserts a pattern exists on a bridge-authored line.
 has_bridge_line() { bridge_lines "$1" | grep -q "$2"; }
 
@@ -196,14 +197,13 @@ for CH in DM; do
   sleep "$GRACE_S"
 
   after=$(newlines "$MARKER")
-  if has_bridge_line "$after" 'Back online, catching up on [1-9][0-9]* messages'; then
-    banner=$(grep -o 'Back online, catching up on [1-9][0-9]* messages' <<<"$after" | head -1)
-    ok "${CH}: recovered + replayed — saw banner '${banner}'"
+  if has_bridge_line "$after" 'Back online, catching up on [1-9][0-9]* message'; then
+    ko "${CH}: unexpected catch-up chat message"
   else
-    ko "${CH}: no catch-up banner (recovered 0 messages)"
+    ok "${CH}: no catch-up chat message"
   fi
 
-  # Secondary: the replayed probe should be handed to the resumed session and
+  # The replayed probe should be handed to the resumed session and
   # answered. Bot replies are free-text, so the probe asks for the token back.
   if contains "$NC" "$(bridge_lines "$after")"; then
     ok "${CH}: replayed probe ${NC} echoed by bridge"
@@ -216,7 +216,7 @@ done
 # Room messages sent while the bridge is down are NOT recovered: joinRoom joins
 # MUC with maxstanzas=0 (history suppressed), so the delayed-room buffer has
 # nothing to collect. Pin it as a non-recovery without a red suite.
-if [ "${SKIP_MUC_LIMIT:-0}" != "1" ]; then
+if [ "${SKIP_MUC_LIMIT:-1}" != "1" ]; then
   NC="$(nonce)-MUC-LIMIT"
   MARKER=$(wc -l < "$(inbox)" 2>/dev/null || echo 0)
   log "MUC known-limitation check: gap room message must NOT be replayed"
@@ -231,11 +231,10 @@ if [ "${SKIP_MUC_LIMIT:-0}" != "1" ]; then
   wait_online || ko "MUC: bridge did not come back online"
   sleep "$GRACE_S"
   after=$(newlines "$MARKER")
-  banner_cnt=$(grep -c 'Back online, catching up on [1-9][0-9]* messages' <<<"$after" || true)
-  if [ "${banner_cnt:-0}" -ge 1 ]; then
-    ko "MUC: unexpected replay banner (gap room message was recovered?)"
+  if has_bridge_line "$after" "$NC"; then
+    ko "MUC: the gap-room probe was echoed (is archive backfill disabled?)"
   else
-    ok "MUC: no replay banner for gap room message (known limitation)"
+    ok "MUC: no echo for gap room message (known limitation)"
   fi
 fi
 
@@ -244,22 +243,30 @@ if [ "${SKIP_NEGATIVE:-0}" != "1" ]; then
   STALE="$(nonce)-STALE"
   MARKER=$(wc -l < "$(inbox)" 2>/dev/null || echo 0)
   log "negative case: send ${STALE} while online, then restart (must not be replayed)"
-  send_dm "$STALE"
-  sleep 2
-  persona-ctl stop "$BRIDGE" >/dev/null 2>&1
-  wait_offline || ko "bridge never showed offline (negative)"
-  sleep "$GAP_S"
-  persona-ctl start "$BRIDGE" >/dev/null 2>&1
-  wait_online || ko "bridge did not come back online (negative)"
-  sleep "$GRACE_S"
-  after=$(newlines "$MARKER")
-  # The stale probe was processed live (before restart); it must NOT produce a
-  # fresh catch-up banner (it arrived before the offline window).
-  banner_cnt=$(grep -c 'Back online, catching up on [1-9][0-9]* messages' <<<"$after" || true)
-  if [ "${banner_cnt:-0}" -ge 1 ]; then
-    ko "negative: unexpected catch-up banner during a no-gap restart"
+  send_dm "window check: reply with exactly the token ${STALE}"
+  saw=0; t=0
+  while [ "$t" -lt "$WAIT_S" ]; do
+    if has_bridge_line "$(newlines "$MARKER")" "$STALE"; then
+      saw=1; break
+    fi
+    sleep 3; t=$((t+3))
+  done
+  if [ "$saw" = 1 ]; then
+    persona-ctl stop "$BRIDGE" >/dev/null 2>&1
+    wait_offline || ko "bridge never showed offline (negative)"
+    MARKER=$(wc -l < "$(inbox)" 2>/dev/null || echo 0)
+    sleep "$GAP_S"
+    persona-ctl start "$BRIDGE" >/dev/null 2>&1
+    wait_online || ko "bridge did not come back online (negative)"
+    sleep "$GRACE_S"
+    after=$(newlines "$MARKER")
+    if has_bridge_line "$after" "$STALE"; then
+      ko "negative: saw the live probe echoed after restart"
+    else
+      ok "negative: no echo of the live probe after restart"
+    fi
   else
-    ok "negative: no catch-up banner when nothing sent in the gap"
+    ko "negative: no live echo of ${STALE}; cannot verify restart deduplication"
   fi
 else
   log "negative case skipped (SKIP_NEGATIVE=1)"
