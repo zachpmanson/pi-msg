@@ -160,7 +160,13 @@ History lines include these identifiers when available:
 - `[thread_id "…"]` is the XMPP thread ID for `send_message.thread_id`.
   It is also shown as a `thread_id:` field in incoming prompts.
 
-They are distinct IDs and must not be interchanged. Sent messages are included
+- `[room-stanza …]` is the room-assigned XEP-0359 ID. For groupchat reactions,
+  use it as `send_reaction.messageId`; the bridge can also resolve a known
+  `[stanza …]` to that room ID. If several conversations match an explicit
+  ID, pass the room JID as `from`. Unknown IDs, rooms where reactions are
+  disabled, and failed writes return an error rather than reporting success.
+
+Archive cursors, stanza IDs, and thread IDs are separate. Sent messages are included
 and marked `[we sent]`. Reading is on demand and never sends a message.
 
 ## Room addressing and delivery

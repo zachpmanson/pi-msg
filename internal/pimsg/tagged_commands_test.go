@@ -114,7 +114,7 @@ func TestNewAcknowledgesExactOriginatingStanza(t *testing.T) {
 					b.handleRoom(m)
 				}
 			}
-			got := regexp.MustCompile(` id="[0-9a-f]+"><reactions`).ReplaceAllString(wire.String(), `><reactions`)
+			got := regexp.MustCompile(` id="[0-9a-f]+"><store xmlns="urn:xmpp:hints"></store><reactions`).ReplaceAllString(wire.String(), `><reactions`)
 			if strings.Count(got, tc.want) != 1 || (strings.Contains(got, "<reactions") && strings.Contains(got, "new session ready")) {
 				t.Fatalf("want only %s, got %s", tc.want, got)
 			}

@@ -100,6 +100,7 @@ type Bridge struct {
 	shuttingDown         bool
 	reactTo              string // full JID of the owner message the current run reacts to
 	reactID              string // stanza id of that message (XEP-0444 target); "" disables
+	reactNeedsLookup     bool   // an outgoing room message starts with only a sender ID
 	turnDest             string // reply destination for the current turn (owner or room jid)
 	messagingSeeded      bool   // the pi-msg messaging contract has been injected into this session (once)
 	reactionAckRun       bool   // a run was woken by an inbound reaction ack (suppress automatic reactions and no-reply recovery)
@@ -1029,6 +1030,9 @@ func formatMessagesRead(conversation string, msgs []InboundMessage, complete boo
 		if m.ID != "" {
 			ids += fmt.Sprintf(" [stanza %s]", m.ID)
 		}
+		if m.Room != "" && m.RoomStanzaID != "" {
+			ids += fmt.Sprintf(" [room-stanza %s]", m.RoomStanzaID)
+		}
 		if m.ThreadID != "" {
 			ids += fmt.Sprintf(" [thread_id %q]", m.ThreadID)
 		}
@@ -1088,28 +1092,8 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 	}
 	switch cmd.Action {
 	case "react":
-		to, rid := cmd.From, cmd.MessageID
-		if to == "" && rid != "" {
-			// No explicit from-JID: look up the cached one.
-			to = b.xmpp.lookupMessage(rid)
-		}
-		if rid == "" {
-			// No explicit message ID: fall back to the current run's target.
-			b.mu.Lock()
-			to, rid = b.reactTo, b.reactID
-			b.mu.Unlock()
-		}
-		b.log("info", fmt.Sprintf("tool-relay react: emoji=%q target to=%q id=%q", cmd.Emoji, to, rid))
-		b.xmpp.SendReaction(to, rid, cmd.Emoji)
-		// Success iff we had a target; reactions are instant.
-		ok := to != "" && rid != ""
-		if !ok {
-			reason := "no reaction target (no messageId and no from-JID supplied)"
-			if cmd.MessageID != "" {
-				reason = fmt.Sprintf("reaction target %q not found in message history (no from-JID supplied; pass from explicitly)", cmd.MessageID)
-			}
-			b.log("warning", reason)
-			b.rpc.RespondUIRelay(id, reason)
+		if err := b.sendToolReaction(cmd.MessageID, cmd.From, cmd.Emoji); err != nil {
+			b.rpc.RespondUIRelay(id, err.Error())
 			return
 		}
 		b.rpc.RespondUIRelay(id, "ok")
@@ -1513,7 +1497,7 @@ func (b *Bridge) handleRoom(m InboundMessage) {
 		if b.acct.ReactionsFor(m.Room) {
 			reactTo = m.Room
 		}
-		b.dispatchCommentary(body, m.Nick, m.Room, m.RealJID, reactTo, m.ID, b.replyContext(m), b.roomNoticeFor(m), m.ThreadID)
+		b.dispatchCommentary(body, m.Nick, m.Room, m.RealJID, reactTo, m.ID, b.replyContext(m), b.roomNoticeFor(m), m.ThreadID, m.RoomStanzaID)
 	case actionNotOurs:
 		// Nothing is handed to the agent, so nothing may stay in the durable
 		// queue: a run will never settle for it (#104). The live path already
@@ -1572,7 +1556,7 @@ func (b *Bridge) handleCanonical(text string, m InboundMessage) {
 	// in-flight turn's routing. Real prompts do update the turn destination.
 	b.setTurnDest(origin, false)
 	b.inboxMarkDelivered(reactID)
-	b.setLifecycleReactTarget(reactTo, reactID)
+	b.setInboundReactTarget(m)
 	b.countInbound(senderName(m.Nick, sender, origin), reactID, t)
 	prompt := b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice, m.ThreadID)
 	// A markable 1:1 message is acknowledged only once pi starts it: register the
@@ -1664,7 +1648,7 @@ func (b *Bridge) sendDisplayedMarker(to, id string) error {
 // block (untrusted by authority, though the block no longer wraps the body — the
 // agent pulls it with read_messages). Slash-commands from non-owners are treated as
 // literal text, never control commands.
-func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID, replyTo string, notice *roomNotice, threadID string) {
+func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID, replyTo string, notice *roomNotice, threadID string, stableID ...string) {
 	t := strings.TrimSpace(body)
 	if t == "" {
 		b.inboxDrop(reactID, "", "")
@@ -1673,7 +1657,11 @@ func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID
 	// A real message supersedes any pending/active reaction-only wake.
 	b.setReactionAckRun(false)
 	b.inboxMarkDelivered(reactID)
-	b.setLifecycleReactTarget(reactTo, reactID)
+	roomID := ""
+	if len(stableID) > 0 {
+		roomID = stableID[0]
+	}
+	b.setInboundReactTarget(InboundMessage{Room: origin, RoomStanzaID: roomID})
 	b.setTurnDest(origin, true) // a peer's handoff: an untagged reply here is the mistake
 	b.countInbound(senderName(nick, sender, origin), reactID, t)
 	b.submitPrompt(b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice, threadID), b.steerBehavior())
@@ -4153,6 +4141,7 @@ func (b *Bridge) idleTick() {
 func (b *Bridge) setReactTarget(to, id string) {
 	b.mu.Lock()
 	b.reactTo, b.reactID = to, id
+	b.reactNeedsLookup = b.xmpp != nil && b.xmpp.isRoomJID(bareJid(to))
 	b.mu.Unlock()
 }
 
@@ -4163,6 +4152,7 @@ func (b *Bridge) setReactTarget(to, id string) {
 func (b *Bridge) setLifecycleReactTarget(to, id string) {
 	b.mu.Lock()
 	b.reactTo, b.reactID = to, id
+	b.reactNeedsLookup = false
 	b.lifecycleReactTo, b.lifecycleReactID = to, id
 	b.mu.Unlock()
 }
@@ -4208,24 +4198,9 @@ func (b *Bridge) currentTurnDest() string {
 	return b.turnDest
 }
 
-// sendReaction sends a XEP-0444 reaction (emoji set) to the current run's
-// target message. No-ops when no target is set (e.g. a room turn, where 1:1
-// reaction tracking doesn't apply). Passing no emoji clears the reaction. This
-// is the ungated path used for deliberate, agent-driven reactions.
-func (b *Bridge) sendReaction(emojis ...string) {
-	b.mu.Lock()
-	to, id := b.reactTo, b.reactID
-	b.mu.Unlock()
-	if to == "" || id == "" {
-		return
-	}
-	b.xmpp.SendReaction(to, id, emojis...)
-}
-
 // lifecycleReact maps a run-lifecycle beat to a reaction, but only when the
 // per-account reactions flag is on — auto-reacting on every run can be noisy,
-// so it's opt-in. Deliberate agent-driven reactions go through sendReaction and
-// share the same flag gate at their call site.
+// so it's opt-in.
 func (b *Bridge) lifecycleReact(emojis ...string) {
 	if !b.acct.Reactions {
 		return
@@ -4917,19 +4892,20 @@ func (b *Bridge) inboxAppend(m InboundMessage) {
 		return // a stateless doer starts with only its task, like the replay paths
 	}
 	b.inbox.append(inboxEntry{
-		ID:        m.ID,
-		From:      m.From,
-		Body:      m.Body,
-		Room:      m.Room,
-		Nick:      m.Nick,
-		RealJID:   m.RealJID,
-		FromOwner: m.FromOwner,
-		Direct:    m.Direct,
-		Addressed: true,
-		ReplyToID: m.ReplyToID,
-		ThreadID:  m.ThreadID,
-		Markable:  m.Markable,
-		At:        time.Now(),
+		ID:           m.ID,
+		From:         m.From,
+		Body:         m.Body,
+		Room:         m.Room,
+		Nick:         m.Nick,
+		RealJID:      m.RealJID,
+		FromOwner:    m.FromOwner,
+		Direct:       m.Direct,
+		Addressed:    true,
+		ReplyToID:    m.ReplyToID,
+		ThreadID:     m.ThreadID,
+		RoomStanzaID: m.RoomStanzaID,
+		Markable:     m.Markable,
+		At:           time.Now(),
 	})
 }
 

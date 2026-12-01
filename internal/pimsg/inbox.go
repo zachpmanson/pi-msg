@@ -93,8 +93,9 @@ type inboxEntry struct {
 	Addressed bool `json:"addressed,omitempty"`
 	// ReplyToID is the XEP-0461 stamp of the message this one answers, so a
 	// re-delivered reply still names its target (#95).
-	ReplyToID string `json:"replyToID,omitempty"`
-	ThreadID  string `json:"threadID,omitempty"`
+	ReplyToID    string `json:"replyToID,omitempty"`
+	ThreadID     string `json:"threadID,omitempty"`
+	RoomStanzaID string `json:"roomStanzaID,omitempty"`
 	// Markable is the inbound XEP-0333 <markable/> flag, carried so a message
 	// re-delivered after a restart can still send its deferred "displayed"
 	// marker once pi reads it (#73).
@@ -116,18 +117,19 @@ func (e inboxEntry) protected() bool { return e.NextBoundaryID != "" || e.Target
 // dispatch path works on, so re-delivery runs the normal classification.
 func (e inboxEntry) message() InboundMessage {
 	return InboundMessage{
-		Body:      e.Body,
-		Nick:      e.Nick,
-		RealJID:   e.RealJID,
-		FromOwner: e.FromOwner,
-		Direct:    e.Direct,
-		ReplyToID: e.ReplyToID,
-		ThreadID:  e.ThreadID,
-		Addressed: e.Addressed,
-		Room:      e.Room,
-		ID:        e.ID,
-		From:      e.From,
-		Markable:  e.Markable,
+		Body:         e.Body,
+		Nick:         e.Nick,
+		RealJID:      e.RealJID,
+		FromOwner:    e.FromOwner,
+		Direct:       e.Direct,
+		ReplyToID:    e.ReplyToID,
+		ThreadID:     e.ThreadID,
+		RoomStanzaID: e.RoomStanzaID,
+		Addressed:    e.Addressed,
+		Room:         e.Room,
+		ID:           e.ID,
+		From:         e.From,
+		Markable:     e.Markable,
 	}
 }
 

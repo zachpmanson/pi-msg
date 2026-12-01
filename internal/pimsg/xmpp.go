@@ -1956,6 +1956,7 @@ type msgHistoryEntry struct {
 	FromJID         string // author of the quoted stanza (XEP-0461)
 	ConversationJID string // chat/room target in which it appeared
 	SenderID        string // original message ID, for room-assigned reply aliases
+	RoomStanzaID    string // verified room-assigned reaction target
 	Timestamp       time.Time
 	Body            string
 	Self            bool
@@ -2103,7 +2104,7 @@ func (b *XMPPBridge) recordRoomReply(room, senderID, stableID, from, body string
 	record := func(key string) {
 		b.recordMessageBodyLocked(key, from, body)
 		e := b.msgHistory[key]
-		e.Self, e.Owner, e.SenderID = self, owner, senderID
+		e.Self, e.Owner, e.SenderID, e.RoomStanzaID = self, owner, senderID, stableID
 		b.msgHistory[key] = e
 	}
 	if senderID != "" {
@@ -2144,7 +2145,7 @@ func (b *XMPPBridge) recordReadHistory(msgs []InboundMessage, directPeer string)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, m := range msgs {
-		if m.ID == "" {
+		if m.ID == "" && (m.Room == "" || m.RoomStanzaID == "") {
 			continue
 		}
 		from := m.From
@@ -2155,10 +2156,19 @@ func (b *XMPPBridge) recordReadHistory(msgs []InboundMessage, directPeer string)
 		if stamp.IsZero() {
 			stamp = time.Now()
 		}
-		b.readHistory[m.ID] = msgHistoryEntry{
+		entry := msgHistoryEntry{
 			FromJID: from, ConversationJID: directPeer, Timestamp: stamp,
 			Body: truncateLabel(strings.TrimSpace(m.Body), msgHistoryBodyCap),
-			Self: m.Own, Owner: m.FromOwner,
+			Self: m.Own, Owner: m.FromOwner, RoomStanzaID: m.RoomStanzaID,
+		}
+		if m.ID != "" {
+			b.readHistory[m.ID] = entry
+		}
+		if m.Room != "" && m.RoomStanzaID != "" {
+			b.readHistory[mucReplyKey(m.Room, m.RoomStanzaID)] = entry
+			if m.ID != "" {
+				b.readHistory[mucSenderKey(m.Room, m.ID)] = entry
+			}
 		}
 	}
 	for len(b.readHistory) > msgHistoryCap {
@@ -2234,6 +2244,7 @@ func (b *XMPPBridge) encodeReaction(to, forID string, emojis []string) error {
 	}
 	msg := struct {
 		stanza.Message
+		Store     xml.Name `xml:"urn:xmpp:hints store"`
 		Reactions struct {
 			XMLName   xml.Name
 			ID        string `xml:"id,attr"`
@@ -2241,6 +2252,7 @@ func (b *XMPPBridge) encodeReaction(to, forID string, emojis []string) error {
 		}
 	}{
 		Message: stanza.Message{To: toJID, Type: msgType},
+		Store:   xml.Name{Space: "urn:xmpp:hints", Local: "store"},
 	}
 	msg.Reactions.XMLName = xml.Name{Space: reactionsNS, Local: "reactions"}
 	msg.Reactions.ID = forID

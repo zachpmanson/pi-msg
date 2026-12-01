@@ -652,7 +652,7 @@ func (b *Bridge) deliverProtected(e inboxEntry) bool {
 			reactTo = m.Room
 		}
 	}
-	b.setLifecycleReactTarget(reactTo, m.ID)
+	b.setInboundReactTarget(m)
 	b.countInbound(senderName(m.Nick, sender, origin), m.ID, strings.TrimSpace(body))
 	prompt := b.composePrompt(strings.TrimSpace(body), origin, sender, m.ID, reactTo, b.replyContext(m), notice, m.ThreadID)
 	if m.Direct && m.Markable {
