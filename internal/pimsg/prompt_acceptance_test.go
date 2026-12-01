@@ -36,7 +36,7 @@ func TestNextRefusesPendingPromptAcceptance(t *testing.T) {
 			case "canonical":
 				f.command("ordinary work", f.b.acct.Owner)
 			case "commentary":
-				f.b.dispatchCommentary("peer work", "peer", "team@muc.x", "peer@x", "", "", "", nil)
+				f.b.dispatchCommentary("peer work", "peer", "team@muc.x", "peer@x", "", "", "", nil, "")
 			case "reaction":
 				f.b.handleReaction(InboundMessage{Direct: true, FromOwner: true, Reactions: []string{"✅"}})
 			}

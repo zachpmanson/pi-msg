@@ -728,6 +728,15 @@ func (b *Bridge) handleSendMessageRelay(id, to, text, replyToID string, options 
 	if len(options) > 1 {
 		wakeRaw = options[1]
 	}
+	var threadRaw json.RawMessage
+	if len(options) > 2 {
+		threadRaw = options[2]
+	}
+	threadID, err := parseThreadID(threadRaw)
+	if err != nil {
+		b.rpc.RespondUIRelay(id, "send_message: "+err.Error())
+		return
+	}
 	allowWake, err := parseAllowWake(wakeRaw)
 	if err != nil {
 		b.rpc.RespondUIRelay(id, "send_message: "+err.Error())
@@ -799,7 +808,7 @@ func (b *Bridge) handleSendMessageRelay(id, to, text, replyToID string, options 
 	started := time.Now()
 	var stanzaID string
 	if kind == destRoom {
-		stanzaID = b.xmpp.SendRoomReply(bareJid(to), text, reply)
+		stanzaID = b.xmpp.SendRoomReply(bareJid(to), text, reply, threadID)
 	} else {
 		// Typing is a transient, best-effort signal. Do not let a failed
 		// chat-state stanza prevent delivery of the actual reply.
@@ -808,7 +817,7 @@ func (b *Bridge) handleSendMessageRelay(id, to, text, replyToID string, options 
 				b.log("warning", fmt.Sprintf("send composing state to %s failed: %v", to, err))
 			}
 		}
-		stanzaID = b.xmpp.SendChatReply(to, text, reply)
+		stanzaID = b.xmpp.SendChatReply(to, text, reply, threadID)
 	}
 	if stanzaID == "" {
 		if kind != destRoom {
@@ -1020,6 +1029,9 @@ func formatMessagesRead(conversation string, msgs []InboundMessage, complete boo
 		if m.ID != "" {
 			ids += fmt.Sprintf(" [stanza %s]", m.ID)
 		}
+		if m.ThreadID != "" {
+			ids += fmt.Sprintf(" [thread_id %q]", m.ThreadID)
+		}
 		fmt.Fprintf(&sb, "\n  %s (%s)%s%s: %s", who, when, ids, reply, strings.Join(strings.Fields(m.Body), " "))
 	}
 	// The page is the newest `limit` messages, so a short result means the archive
@@ -1048,6 +1060,7 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 		Text         string             `json:"text"`
 		ReplyTo      string             `json:"replyTo"`
 		ReplyTimeout json.RawMessage    `json:"replyTimeoutSeconds"`
+		ThreadID     json.RawMessage    `json:"threadId"`
 		AllowWake    json.RawMessage    `json:"allowWake"`
 		Target       string             `json:"target"`
 		MessageID    string             `json:"messageId"`
@@ -1133,7 +1146,7 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 			b.rpc.RespondUIRelay(id, url)
 		}()
 	case "send_message":
-		b.handleSendMessageRelay(id, cmd.To, cmd.Text, cmd.ReplyTo, cmd.ReplyTimeout, cmd.AllowWake)
+		b.handleSendMessageRelay(id, cmd.To, cmd.Text, cmd.ReplyTo, cmd.ReplyTimeout, cmd.AllowWake, cmd.ThreadID)
 	case "read_messages":
 		b.handleReadMessagesRelay(id, cmd.Target, cmd.Limit, cmd.Since, cmd.Before)
 	case "process_count":
@@ -1500,7 +1513,7 @@ func (b *Bridge) handleRoom(m InboundMessage) {
 		if b.acct.ReactionsFor(m.Room) {
 			reactTo = m.Room
 		}
-		b.dispatchCommentary(body, m.Nick, m.Room, m.RealJID, reactTo, m.ID, b.replyContext(m), b.roomNoticeFor(m))
+		b.dispatchCommentary(body, m.Nick, m.Room, m.RealJID, reactTo, m.ID, b.replyContext(m), b.roomNoticeFor(m), m.ThreadID)
 	case actionNotOurs:
 		// Nothing is handed to the agent, so nothing may stay in the durable
 		// queue: a run will never settle for it (#104). The live path already
@@ -1561,7 +1574,7 @@ func (b *Bridge) handleCanonical(text string, m InboundMessage) {
 	b.inboxMarkDelivered(reactID)
 	b.setLifecycleReactTarget(reactTo, reactID)
 	b.countInbound(senderName(m.Nick, sender, origin), reactID, t)
-	prompt := b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice)
+	prompt := b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice, m.ThreadID)
 	// A markable 1:1 message is acknowledged only once pi starts it: register the
 	// marker against the exact prompt text and let the matching user
 	// `message_start` fire it (#73). A message with no usable stanza id, or a
@@ -1651,7 +1664,7 @@ func (b *Bridge) sendDisplayedMarker(to, id string) error {
 // block (untrusted by authority, though the block no longer wraps the body — the
 // agent pulls it with read_messages). Slash-commands from non-owners are treated as
 // literal text, never control commands.
-func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID, replyTo string, notice *roomNotice) {
+func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID, replyTo string, notice *roomNotice, threadID string) {
 	t := strings.TrimSpace(body)
 	if t == "" {
 		b.inboxDrop(reactID, "", "")
@@ -1663,7 +1676,7 @@ func (b *Bridge) dispatchCommentary(body, nick, origin, sender, reactTo, reactID
 	b.setLifecycleReactTarget(reactTo, reactID)
 	b.setTurnDest(origin, true) // a peer's handoff: an untagged reply here is the mistake
 	b.countInbound(senderName(nick, sender, origin), reactID, t)
-	b.submitPrompt(b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice), b.steerBehavior())
+	b.submitPrompt(b.composePrompt(t, origin, sender, reactID, reactTo, replyTo, notice, threadID), b.steerBehavior())
 	b.busyPresence("thinking…")
 }
 
@@ -2330,8 +2343,12 @@ func (b *Bridge) roomsContract() string {
 	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
 }
 
-func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice) string {
+func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice, thread ...string) string {
 	var sb strings.Builder
+	threadID := ""
+	if len(thread) > 0 {
+		threadID = thread[0]
+	}
 	// Seed the pi-msg messaging contract once per session (fresh session or after
 	// /new) so the agent knows the protocol without paying a per-message cost.
 	// Resumed sessions skip this: their context already contains the contract
@@ -2341,7 +2358,7 @@ func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo s
 	// the agent pulls the text itself with read_messages. Only a 1:1 DM or the
 	// invocation-time initial prompt still carries the body, below.
 	if notice != nil {
-		b.writeRoomPointer(&sb, *notice, origin, sender, reactID, reactTo)
+		b.writeRoomPointer(&sb, *notice, origin, sender, reactID, reactTo, threadID)
 		return sb.String()
 	}
 	if b.acct.RoomMode() && origin != "" {
@@ -2365,6 +2382,9 @@ func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo s
 	// they were referring to (#95).
 	if replyTo != "" {
 		fmt.Fprintf(&sb, "in-reply-to: %s\n", replyTo)
+	}
+	if threadID != "" {
+		fmt.Fprintf(&sb, "thread_id: %q\n", threadID)
 	}
 	sb.WriteString(body)
 	return sb.String()
@@ -2393,7 +2413,7 @@ func (b *Bridge) seedContracts(sb *strings.Builder) {
 // with read_messages. The body is deliberately absent, and no field line repeats a
 // jid the commentary already names. The read_messages call is the last line and
 // carries no failed-read clause — the extension already reports its own errors.
-func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sender, reactID, reactTo string) {
+func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sender, reactID, reactTo, threadID string) {
 	switch n.kind {
 	case noticeOwnerBroadcast:
 		sb.WriteString("[pi-msg: room: This owner message reached you via ordinary room routing. The text is not in this prompt.\n")
@@ -2416,6 +2436,9 @@ func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sen
 	}
 	if reactTo != "" {
 		fmt.Fprintf(sb, "react-to: %s\n", reactTo)
+	}
+	if threadID != "" {
+		fmt.Fprintf(sb, "thread_id: %q\n", threadID)
 	}
 	fmt.Fprintf(sb, "Check message using read_messages(target=%q, limit=15).]", origin)
 }
@@ -4904,6 +4927,7 @@ func (b *Bridge) inboxAppend(m InboundMessage) {
 		Direct:    m.Direct,
 		Addressed: true,
 		ReplyToID: m.ReplyToID,
+		ThreadID:  m.ThreadID,
 		Markable:  m.Markable,
 		At:        time.Now(),
 	})

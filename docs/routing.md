@@ -118,7 +118,7 @@ it is **not** authorization to DM a room participant. To address a member,
 **send to the room JID and mention the member in text** by name or `@name`;
 otherwise the receiver may not see it.
 
-### Threading a reply
+### Stanza replies and XMPP threads
 
 `reply_to` is optional. Omit it for ordinary replies, even when an incoming stanza ID is available.
 Provide a stanza ID (shown as `[stanza …]` in history or in an incoming prompt) when explicitly threading
@@ -127,7 +127,16 @@ particular message. It adds an XEP-0461 reply stamp and must refer to a message
 in the same conversation as `to`. The ID must be present in live message history
 or have been returned by `read_messages`. IDs are not destination aliases: use
 `to` to select the conversation. A rejected or unknown ID fails the tool call
-rather than silently sending an unthreaded message.
+rather than silently dropping the reply stamp.
+
+`thread_id` is optional and sets the core XMPP `<thread>` element, independently
+of `reply_to`. To continue a thread, send to the same conversation and copy the
+exact ID shown in the incoming prompt or `read_messages`, without the display
+quotes. For example, `send_message(to=room, text="Got it", thread_id="abc")`.
+Omit it for unthreaded sends; an empty or invalid ID is rejected. Every chunk of
+a split send carries the thread ID. It does not change destination permissions,
+mention routing, or reply watches. Slack threading additionally depends on the
+bridge translating XMPP thread IDs.
 
 ## Reading history
 
@@ -143,11 +152,13 @@ window is the newest 30 messages (maximum 100), oldest first. `since` accepts
 an RFC 3339 timestamp or a relative age such as `2h`; `before` pages older
 history using the archive cursor `[id …]`.
 
-History lines include both identifiers when available:
+History lines include these identifiers when available:
 
 - `[id …]` is the archive pagination cursor for `before`.
 - `[stanza …]` is the message ID for `send_message.reply_to` or
   `send_reaction.messageId`.
+- `[thread_id "…"]` is the XMPP thread ID for `send_message.thread_id`.
+  It is also shown as a `thread_id:` field in incoming prompts.
 
 They are distinct IDs and must not be interchanged. Sent messages are included
 and marked `[we sent]`. Reading is on demand and never sends a message.

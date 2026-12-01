@@ -32,7 +32,7 @@ sequenceDiagram
 - `/next` (or standalone `&`) to reset immediately and reconcile the old session in the background
 - Pi slash commands work over chat
 - XMPP DMs and group chats
-- Explicit outbound messages via `send_message`; final assistant text is internal
+- Explicit outbound messages via `send_message`, with optional XMPP thread IDs; final assistant text is internal
 - Threaded replies via `reply_to`
 - Room and 1:1 history via `read_messages`
 - MAM supported

@@ -330,6 +330,7 @@ type InboundMessage struct {
 	// referred to (issue #95).
 	ReplyToID  string
 	ReplyToJID string
+	ThreadID   string // core XMPP <thread> text; independent of XEP-0461
 
 	// Addressed records that this message already passed the room-address check,
 	// set when it was received live and carried on a re-delivered inbox entry. An
@@ -1002,6 +1003,7 @@ type incomingMsg struct {
 	typ          string
 	body         string
 	id           string
+	threadID     string
 	delay        bool      // carried a XEP-0203 <delay/> (server-replayed history)
 	delayStamp   time.Time // the <delay stamp> attr, zero if absent/unparsable
 	wantReceipt  bool      // carried a XEP-0184 <request/> (delivery receipt)
@@ -1059,6 +1061,7 @@ func (b *XMPPBridge) handle(t xmlstream.TokenReadEncoder, start *xml.StartElemen
 		if m.typ == "groupchat" {
 			m.roomStanzaID = mucStanzaID(toks, bareJid(m.from))
 		}
+		m.threadID = messageThread(toks, start.Name.Space)
 		_, m.wantReceipt = element(toks, receiptsNS, "request")
 		_, m.markable = element(toks, chatMarkersNS, "markable")
 		b.dispatch(m)
@@ -1257,7 +1260,7 @@ func (b *XMPPBridge) dispatchDirect(m incomingMsg) {
 		b.log("info", fmt.Sprintf("chat marker: inbound stanza dispatched to bridge stanza_id=%q", m.id))
 	}
 	b.dispatchReplyAware(InboundMessage{Body: m.body, RealJID: b.ownerBare, FromOwner: true, Direct: true, ID: m.id, From: m.from, Stamp: m.delayStamp, Reactions: m.reactions, ReactionID: m.reactionFor,
-		ReplyToID: m.replyToID, ReplyToJID: m.replyToJID, Markable: m.markable})
+		ReplyToID: m.replyToID, ReplyToJID: m.replyToJID, ThreadID: m.threadID, Markable: m.markable})
 }
 
 // dispatchRoom applies groupchat guards and forwards room messages to onMsg,
@@ -1305,6 +1308,7 @@ func (b *XMPPBridge) dispatchRoom(m incomingMsg) {
 			b.bufferReplay(InboundMessage{
 				ReplyToID:    m.replyToID,
 				ReplyToJID:   m.replyToJID,
+				ThreadID:     m.threadID,
 				Body:         m.body,
 				Nick:         nick,
 				RealJID:      real,
@@ -1344,6 +1348,7 @@ func (b *XMPPBridge) dispatchRoom(m incomingMsg) {
 		Room:         room,
 		ReplyToID:    m.replyToID,
 		ReplyToJID:   m.replyToJID,
+		ThreadID:     m.threadID,
 		ID:           m.id,
 		RoomStanzaID: m.roomStanzaID,
 		From:         m.from,
@@ -1582,14 +1587,14 @@ func (b *XMPPBridge) SendActive(to string) error {
 // first chunk of a split message carries the stamp. A client threads on the
 // first stanza, and a repeat of the element on every chunk makes each chunk a
 // separate reply to the same parent.
-func (b *XMPPBridge) SendChatReply(to, text string, reply *replyTarget) string {
+func (b *XMPPBridge) SendChatReply(to, text string, reply *replyTarget, thread ...string) string {
 	if b.currentSession() == nil {
 		b.log("warning", "send skipped: not online")
 		return ""
 	}
 	var lastID string
 	for i, part := range chunk(text, maxBody) {
-		id, err := b.encodeChat(to, part, stanza.ChatMessage, replyForChunk(i, reply))
+		id, err := b.encodeChat(to, part, stanza.ChatMessage, replyForChunk(i, reply), thread...)
 		if err != nil {
 			b.log("error", "send failed: "+err.Error())
 			break
@@ -1819,13 +1824,14 @@ type chatMessage struct {
 	Body   string            `xml:"body"`
 	Active *chatStateElement `xml:",omitempty"`
 	Reply  *replyElem        `xml:"reply,omitempty"`
+	Thread string            `xml:"thread,omitempty"`
 }
 
 // chatStanza builds one outbound message stanza. reply, when it names both an
 // author and an id, adds the XEP-0461 <reply/> child. A half-filled reply adds
 // nothing: one attribute alone threads nowhere, and an element with a missing
 // attribute is worse than no element.
-func chatStanza(id string, to jid.JID, typ stanza.MessageType, body string, reply *replyTarget) chatMessage {
+func chatStanza(id string, to jid.JID, typ stanza.MessageType, body string, reply *replyTarget, thread ...string) chatMessage {
 	msg := chatMessage{
 		Message: stanza.Message{ID: id, To: to, Type: typ},
 		Body:    body,
@@ -1835,6 +1841,9 @@ func chatStanza(id string, to jid.JID, typ stanza.MessageType, body string, repl
 	}
 	if reply != nil && reply.author != "" && reply.id != "" {
 		msg.Reply = &replyElem{To: reply.author, ID: reply.id}
+	}
+	if len(thread) > 0 {
+		msg.Thread = thread[0]
 	}
 	return msg
 }
@@ -1851,7 +1860,7 @@ func replyForChunk(i int, reply *replyTarget) *replyTarget {
 
 // encodeChat sends one message stanza. A non-nil reply adds the XEP-0461
 // <reply/> child that names the message this one answers.
-func (b *XMPPBridge) encodeChat(to, body string, typ stanza.MessageType, reply *replyTarget) (string, error) {
+func (b *XMPPBridge) encodeChat(to, body string, typ stanza.MessageType, reply *replyTarget, thread ...string) (string, error) {
 	session := b.currentSession()
 	if session == nil {
 		return "", fmt.Errorf("not online")
@@ -1861,7 +1870,7 @@ func (b *XMPPBridge) encodeChat(to, body string, typ stanza.MessageType, reply *
 		return "", fmt.Errorf("invalid recipient %q: %w", to, err)
 	}
 	id := newStanzaID()
-	msg := chatStanza(id, toJID, typ, body, reply)
+	msg := chatStanza(id, toJID, typ, body, reply, thread...)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return id, b.encodeMessage(ctx, session, msg, to, id, body)
@@ -2478,14 +2487,14 @@ func (b *XMPPBridge) SendRoomTo(room, text string) string {
 // SendRoomReply is SendRoomTo with an optional XEP-0461 reply stamp, carried on
 // the first chunk only. Rooms are in scope for the stamp because the agent
 // names the answered message. The bridge never infers one.
-func (b *XMPPBridge) SendRoomReply(room, text string, reply *replyTarget) string {
+func (b *XMPPBridge) SendRoomReply(room, text string, reply *replyTarget, thread ...string) string {
 	if b.currentSession() == nil {
 		b.log("warning", "room send skipped: not online")
 		return ""
 	}
 	var lastID string
 	for i, part := range chunk(text, maxBody) {
-		id, err := b.encodeChat(room, part, stanza.GroupChatMessage, replyForChunk(i, reply))
+		id, err := b.encodeChat(room, part, stanza.GroupChatMessage, replyForChunk(i, reply), thread...)
 		if err != nil {
 			b.log("error", "room send failed: "+err.Error())
 			break

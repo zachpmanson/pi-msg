@@ -447,6 +447,7 @@ func (b *XMPPBridge) collectMAMResult(toks []xml.Token, res xml.StartElement) {
 	// id (#117).
 	m := InboundMessage{Body: body, ID: id, ArchiveID: attr(res.Attr, "id"), From: from, Stamp: stamp, Own: ownLine, Historical: true, OriginJID: origin}
 	m.RoomStanzaID, m.OccupantID = scopedID, occupantID
+	m.ThreadID = messageThread(rest, archStart.Name.Space)
 	// A recovered message can itself be a XEP-0461 reply; keep the stamp so the
 	// prompt names what it answers (#95).
 	if re, ok := element(rest, replyNS, "reply"); ok {
