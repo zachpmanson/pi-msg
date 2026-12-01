@@ -54,7 +54,7 @@ func TestMatchTrigger(t *testing.T) {
 		{"hey **@pi**", true, "hey **@pi**"},
 		{"pi inspect ``@peppy``", true, "pi inspect ``@peppy``"},
 		{"pi inspect ``escaped ` @peppy``", true, "pi inspect ``escaped ` @peppy``"},
-		{"pi: ask @peppy", false, ""},
+		{"pi: ask @peppy", true, "ask @peppy"},
 
 		// Bare mentions, the form added in #106. With no ambient buffer a missed
 		// address means the message does not exist for the agent, so prose that
@@ -260,6 +260,23 @@ func TestMUCStanzaID(t *testing.T) {
 	}
 }
 
+func TestLeadingAddressWithAdditionalTags(t *testing.T) {
+	b := roomBridge()
+	const room = "team@muc.x.com"
+	for _, body := range []string{
+		"pi: ask @demo to reply in the thread",
+		"Pi, ask @demo to reply in the thread",
+	} {
+		m := InboundMessage{Body: body, Nick: "peer", Room: room}
+		if got, stripped, bare := b.classify(m); got != actionCommentary || stripped != "ask @demo to reply in the thread" || bare != "" {
+			t.Errorf("classify(%q) = (%v, %q, %q); want addressed peer prompt with its leading address stripped", body, got, stripped, bare)
+		}
+		if addressed, _ := parseRoomAddressing(body).matchName("demo"); !addressed {
+			t.Errorf("explicit second tag lost in %q", body)
+		}
+	}
+}
+
 // With optional idle fan-out enabled, unaddressed owner messages reach free
 // agents. Bare names are additive; explicit tags and anchored replies narrow
 // delivery to their intended recipients.
@@ -301,6 +318,9 @@ func TestOwnerMessageRouting(t *testing.T) {
 		{"owner bare name doesn't expand ordinary fan-out for us", "peppy have a look at the parser", "", true, "", true, actionNotOurs},
 		{"our bare name reaches us directly", "hello pi", "", true, "", true, actionCanonical},
 		{"our bare name ignored alongside an explicit tag", "@peppy ask pi about this", "", true, "away", true, actionNotOurs},
+		{"leading address is independent of an explicit tag", "Pi: ask @peppy about this", "", true, "away", true, actionCanonical},
+		{"leading address plus a tag still excludes unaddressed agents", "peppy: ask @unknown about pi", "", true, "away", true, actionNotOurs},
+		{"leading address in a quote is not a tag", "> pi: ask @peppy\n@peppy check", "", true, "away", true, actionNotOurs},
 		{"unknown explicit tag is still exclusive", "@unknown ask pi about this", "", true, "away", true, actionNotOurs},
 		{"unix user and host don't tag us", "how big is pi@peppy", "", true, "", true, actionNotOurs},
 		{"unix user and host don't suppress fan-out", "how big is peppy@pi", "", true, "away", true, actionCanonical},

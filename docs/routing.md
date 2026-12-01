@@ -172,15 +172,18 @@ and marked `[we sent]`. Reading is on demand and never sends a message.
 ## Room addressing and delivery
 
 Standalone `@name` tags make routing exclusive: pi-msg delivers to the
-explicitly tagged agents and the known reply-parent author, not to agents
-mentioned only by bare name or normally eligible through participation. An
-unknown `@name` still makes the message exclusive, but matches no agent.
+explicitly tagged agents, the known reply-parent author, and the addressee
+at the start of the message (`name:` or `name,`). Ordinary bare names and
+participation do not add recipients. An unknown `@name` still makes the
+message exclusive, but does not itself add a recipient. For example,
+`agent: ask @bot to reply` reaches `agent` even if `bot` is not a pi-msg peer.
 `@all` addresses the room; `@free` adds idle agents (away/XA or not yet asked
 to work and not currently working).
 
 Without any explicit tags, a bare name tags that agent and leaves ordinary
-unaddressed routing in place for everyone else. `name:` and `name,` follow
-the same rule. Block quotes, fenced code, inline code, and `user@host` tokens
+unaddressed routing in place for everyone else. A leading `name:` or
+`name,` also leaves ordinary routing in place when there are no `@name` tags.
+Block quotes, fenced code, inline code, and `user@host` tokens
 (including emails and JIDs) do not count as mentions. Messages not delivered
 as prompts are not queued for later; they remain in `read_messages`.
 

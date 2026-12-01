@@ -66,6 +66,7 @@ func TestWakeGuardRoomTransport(t *testing.T) {
 		{name: "bare name", text: "Alice please check", show: "away", node: capsNode, blocked: true},
 		{name: "leading colon", text: "ALICE: hello", show: "away", node: capsNode, blocked: true},
 		{name: "leading comma", text: "alice, hello", show: "away", node: capsNode, blocked: true},
+		{name: "leading colon alongside another tag", text: "alice: ask @demo to reply", show: "away", node: capsNode, blocked: true},
 		{name: "inline colon", text: "hey alice: hello", show: "away", node: capsNode, blocked: true},
 		{name: "bare name boundary", text: "alices malice", show: "away", node: capsNode},
 		{name: "sigil prefix is not a match", text: "@alices", show: "away", node: capsNode},
