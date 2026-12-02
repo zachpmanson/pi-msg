@@ -2328,7 +2328,7 @@ func (b *Bridge) roomsContract() string {
 	if b.acct.UntaggedOwnerToFree {
 		ownerRouting = "Unaddressed owner messages may reach idle agents or recent room participants"
 	}
-	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
+	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. With @name tags, route only to explicit tags, an initial name: or name, addressee, and the author of a known reply parent. Without @name tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
 }
 
 func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice, thread ...string) string {
@@ -2450,8 +2450,9 @@ func (b *Bridge) matchTrigger(room, body string) (bool, string) {
 }
 
 // roomAddressing is shared by inbound routing and the outbound wake guard.
-// The presence of any valid @handle makes the address list exclusive.
-// Otherwise a bare name adds a recipient without restricting other delivery.
+// Any @handle makes addressing exclusive to explicit tags and the leading
+// name: or name, addressee (a known reply target is handled separately).
+// Without @handles, bare names add recipients without restricting delivery.
 type roomAddressing struct {
 	body, scan string
 	handles    []string
@@ -2518,20 +2519,28 @@ func taggedRoomCommand(body string) (targets roomAddressing, command string) {
 	return targets, ""
 }
 
+// A leading salutation is a direct address, even if the body also tags
+// someone else (for example, "agent: ask @bot to reply").
+func (a roomAddressing) leadingAddress(name string) bool {
+	if name == "" || len(a.body) <= len(name) || !strings.EqualFold(a.body[:len(name)], name) {
+		return false
+	}
+	c := a.body[len(name)]
+	return c == ':' || c == ','
+}
+
 func (a roomAddressing) matchName(name string) (bool, string) {
 	if name == "" {
 		return false, ""
+	}
+	if a.leadingAddress(name) {
+		return true, strings.TrimSpace(a.body[len(name)+1:])
 	}
 	if len(a.handles) != 0 {
 		if a.hasHandle(name) {
 			return true, a.body
 		}
 		return false, ""
-	}
-	if len(a.body) > len(name) && strings.EqualFold(a.body[:len(name)], name) {
-		if c := a.body[len(name)]; c == ':' || c == ',' {
-			return true, strings.TrimSpace(a.body[len(name)+1:])
-		}
 	}
 	if containsMention(a.scan, name, "") {
 		return true, a.body
@@ -2615,10 +2624,7 @@ func (b *Bridge) hasRun() bool {
 
 // bareMention identifies prose matches for the false-trigger log (#106).
 func (a roomAddressing) bareMention(name string) string {
-	if len(a.handles) != 0 || containsMention(a.scan, name, ":") {
-		return ""
-	}
-	if len(a.body) > len(name) && a.body[len(name)] == ',' && strings.EqualFold(a.body[:len(name)], name) {
+	if len(a.handles) != 0 || a.leadingAddress(name) || containsMention(a.scan, name, ":") {
 		return ""
 	}
 	if containsMention(a.scan, name, "") {

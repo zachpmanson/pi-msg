@@ -145,7 +145,7 @@ func (b *Bridge) observeReplyMessage(m InboundMessage) {
 func (b *Bridge) directReplyPing(room, body string) bool {
 	addr := parseRoomAddressing(body)
 	for _, name := range []string{b.acct.TriggerFor(room), b.xmpp.ownNick(room)} {
-		if addr.hasHandle(name) || (len(addr.handles) == 0 && containsMention(addr.scan, name, ":,")) {
+		if addr.hasHandle(name) || addr.leadingAddress(name) || (len(addr.handles) == 0 && containsMention(addr.scan, name, ":,")) {
 			return true
 		}
 	}

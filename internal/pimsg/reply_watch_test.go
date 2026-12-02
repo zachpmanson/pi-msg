@@ -50,10 +50,11 @@ func TestReplyWatchOnlyQualifyingRepliesCancel(t *testing.T) {
 		{name: "room broadcast", room: true, m: InboundMessage{Room: "team@muc.x", Body: "@everyone answer"}},
 		{name: "free broadcast", room: true, m: InboundMessage{Room: "team@muc.x", Body: "@free answer"}},
 		{name: "wrong thread", room: true, m: InboundMessage{Room: "team@muc.x", Body: "answer", ReplyToID: "other"}},
+		{name: "leading address alongside another tag", room: true, m: InboundMessage{Room: "team@muc.x", Body: "pi: ask @demo"}, cancel: true},
 		{name: "watched thread", room: true, m: InboundMessage{Room: "team@muc.x", Body: "answer", ReplyToID: "sent-1"}, cancel: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			b := newTestBridge(ResolvedAccount{Owner: "zach@x", Rooms: []string{"team@muc.x"}})
+			b := newTestBridge(ResolvedAccount{RoomTrigger: "pi", Owner: "zach@x", Rooms: []string{"team@muc.x"}})
 			to := "zach@x"
 			if tt.room {
 				to = "team@muc.x"
