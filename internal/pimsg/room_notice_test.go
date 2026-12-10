@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // capturedPrompt reads the first prompt JSON line an RPCClient wrote and returns
@@ -146,14 +147,14 @@ func TestReactionAckQuotesOurOwnMessage(t *testing.T) {
 	var buf bytes.Buffer
 	b.rpc = &RPCClient{stdin: &nopClose{buf: &buf}, mu: sync.Mutex{}}
 	const target = "c0ffee00c0ffee00"
-	b.xmpp.recordSelfMessage(target, room, "**D.** Baton → @slippy for **E**")
+	b.xmpp.recordRoomReply(room, "sender-id", target, room+"/pi", "**D.** Baton → @slippy for **E**", true, false)
 
 	b.handleReaction(InboundMessage{
 		Room: room, Nick: "fox", From: room + "/fox",
 		ReactionID: target, Reactions: []string{"✅"},
 	})
 
-	want := `[pi-msg: room: fox reacted ✅ to your message "**D.** Baton → @slippy for **E**". You may acknowledge, act on it, or ignore; no reply is required unless you need to send a message with send_message.]`
+	want := `[pi-msg: room: fox reacted ✅ to your message "**D.** Baton → @slippy for **E**" in testing@muc.chat.zachmanson.com (room stanza ID "c0ffee00c0ffee00"). You may acknowledge, act on it, or ignore; no reply is required unless you need to send a message with send_message.]`
 	if got := capturedPrompt(t, &buf); got != want {
 		t.Errorf("reaction ack:\n got: %q\nwant: %q", got, want)
 	}
@@ -167,7 +168,7 @@ func TestReactionAckOwnerNick(t *testing.T) {
 	var buf bytes.Buffer
 	b.rpc = &RPCClient{stdin: &nopClose{buf: &buf}, mu: sync.Mutex{}}
 	const target = "c0ffee00c0ffee00"
-	b.xmpp.recordSelfMessage(target, room, "short reply")
+	b.xmpp.recordRoomReply(room, "sender-id", target, room+"/pi", "short reply", true, false)
 
 	b.handleReaction(InboundMessage{
 		Room: room, Nick: "zach", From: room + "/zach", FromOwner: true,
@@ -177,6 +178,34 @@ func TestReactionAckOwnerNick(t *testing.T) {
 	got := capturedPrompt(t, &buf)
 	if !strings.HasPrefix(got, "[pi-msg: room: owner reacted 👍 to your message ") {
 		t.Errorf("owner reactor should render as owner: %q", got)
+	}
+}
+
+func TestOwnerReactionDoesNotUseUnscopedTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, reactionID string
+	}{
+		{"another room reuses our stable ID", "stable-id"},
+		{"our sender ID is not a reaction target", "client-id"},
+		{"unknown stable ID", "evicted-id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, room := roomWith("peer")
+			const other = "other@muc.x.com"
+			b.xmpp.recordRoomReply(room, "client-id", "own-in-room", room+"/pi", "ours in this room", true, false)
+			b.xmpp.recordRoomReply(other, "other-client-id", "stable-id", other+"/pi", "ours in another room", true, false)
+			b.xmpp.recordRoomReply(room, "peer-client-id", "stable-id", room+"/peer", "their message", false, false)
+			b.xmpp.recordSelfMessage("client-id", room, "ours, global legacy index")
+			b.xmpp.noteSpoke(room)
+			b.acct.AutoreconcileTimeout = time.Hour
+			before := b.auto.state.Generation
+			var buf bytes.Buffer
+			b.rpc = &RPCClient{stdin: &nopClose{buf: &buf}}
+			b.onInbound(InboundMessage{Room: room, Nick: "zach", FromOwner: true, From: room + "/zach", ReactionID: tc.reactionID, Reactions: []string{"🚀"}})
+			if b.reactionAckRun || buf.Len() != 0 || b.currentTurnDest() != "" || b.auto.state.Generation != before {
+				t.Fatal("a reaction without a verified own target in this room changed turn or activity state")
+			}
+		})
 	}
 }
 

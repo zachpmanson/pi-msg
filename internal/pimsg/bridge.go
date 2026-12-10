@@ -1192,7 +1192,7 @@ func (b *Bridge) onInbound(m InboundMessage) {
 	// In enabled mode, admitted-arrival activity can revoke a native command
 	// even while short reset serialization is in progress. Routing still runs
 	// again under the normal admission lock; ignored chatter is not activity.
-	if b.acct.AutoreconcileTimeout > 0 && !(m.Room != "" && m.Nick != "" && b.xmpp != nil && strings.EqualFold(m.Nick, b.xmpp.ownNick(m.Room))) {
+	if b.acct.AutoreconcileTimeout > 0 && (m.Direct || len(m.Reactions) == 0) && !(m.Room != "" && m.Nick != "" && b.xmpp != nil && strings.EqualFold(m.Nick, b.xmpp.ownNick(m.Room))) {
 		if m.Direct {
 			b.autoActivity()
 		} else if action, _, _ := b.classify(m); action != actionNotOurs {
@@ -1274,21 +1274,20 @@ func (b *Bridge) handleReaction(m InboundMessage) {
 	}
 	joint := strings.Join(m.Reactions, " ")
 	b.log("notice", fmt.Sprintf("inbound reaction from %s: %s (target %q)", render, joint, m.ReactionID))
-	// A room reaction only addresses us when it is acking something WE said, or
-	// when the owner acks a message we cannot attribute to a peer. A reaction to
-	// another occupant's message is somebody else's conversation: with no ambient
-	// buffer and no passive awareness (#106), waking on it would be the last
-	// surviving room path where a non-addressing message costs a turn — and an
-	// owner's reaction to a peer's message is that peer's business.
+	// A room reaction is addressed only by a verified room-assigned target ID.
+	// Owner status does not turn a cache miss into a broadcast.
+	var target msgHistoryEntry
 	if !m.Direct {
-		if b.xmpp != nil && b.xmpp.replyTargetOther(m.ReactionID) {
-			b.log("info", fmt.Sprintf("reaction from %s dropped: it targets another agent's message (#106)", render))
+		var known bool
+		if b.xmpp != nil {
+			target, known = b.xmpp.lookupRoomReaction(m.Room, m.ReactionID)
+		}
+		if !known || !target.Self {
+			b.log("info", fmt.Sprintf("reaction from %s dropped: no verified own target in %s", render, m.Room))
 			return
 		}
-		if !m.FromOwner && !b.xmppIsSelfMessage(m.ReactionID) {
-			b.log("info", fmt.Sprintf("reaction from %s dropped: it targets a message that is not ours (#106)", render))
-			return
-		}
+	} else if b.xmpp != nil {
+		target, _ = b.xmpp.lookupMessageEntry(m.ReactionID)
 	}
 	// A run already in flight must not be interrupted by a steering prompt, and
 	// there is no longer a buffer to hold the ack for later. An ack carries no
@@ -1300,36 +1299,20 @@ func (b *Bridge) handleReaction(m InboundMessage) {
 	// Idle: wake the agent so the ack is readable now. It may acknowledge, act,
 	// or stay silent; no owner message is required (issue #27).
 	b.noteInboundActivity()
+	location := ""
 	if m.Direct {
 		b.setTurnDest(b.acct.Owner, false)
 	} else {
 		b.setTurnDest(m.Room, false) // a reaction ack is not a handoff
+		location = fmt.Sprintf(" in %s (room stanza ID %q)", m.Room, m.ReactionID)
 	}
 	b.setReactionAckRun(true)
-	// The ack quotes OUR OWN message being reacted to (#58, case D) — never the
-	// reaction itself. msgHistory already records outbound bodies at send time,
-	// so no new plumbing is needed; an unknown id (evicted from the ring, or a
-	// test with no transport) renders an empty excerpt.
-	excerpt := ""
-	if b.xmpp != nil {
-		if e, ok := b.xmpp.lookupMessageEntry(m.ReactionID); ok {
-			excerpt = reactionExcerpt(e.Body)
-		}
-	}
 	b.submitPrompt(
-		fmt.Sprintf("[pi-msg: room: %s reacted %s to your message %q. You may acknowledge, act on it, or ignore; no reply is required unless you need to send a message with send_message.]", render, joint, excerpt),
+		fmt.Sprintf("[pi-msg: room: %s reacted %s to your message %q%s. You may acknowledge, act on it, or ignore; no reply is required unless you need to send a message with send_message.]", render, joint, reactionExcerpt(target.Body), location),
 		b.steerBehavior())
 	if b.xmpp != nil {
 		b.xmpp.SetPresence("dnd", "thinking…")
 	}
-}
-
-// xmppIsSelfMessage asks the transport whether a stanza id is one we sent, so a
-// room reaction can be matched to our own message. It answers false when there
-// is no transport (tests) or the id is unknown — the bridge then treats the
-// reaction as somebody else's conversation.
-func (b *Bridge) xmppIsSelfMessage(id string) bool {
-	return b.xmpp != nil && b.xmpp.isSelfMessage(id)
 }
 
 // reactionExcerpt shortens the quoted body of our own reacted-to message to its

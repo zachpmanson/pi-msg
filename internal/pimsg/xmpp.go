@@ -2022,18 +2022,17 @@ func (b *XMPPBridge) isSelfMessage(id string) bool {
 	return b.msgHistory[id].Self
 }
 
-// replyTargetOther reports whether id belongs to a message we have seen that
-// came from neither us nor the owner — i.e. a peer's message. An unknown id
-// answers false: the sender could be anyone, including us before a restart, so
-// "not ours" cannot be concluded from silence.
-func (b *XMPPBridge) replyTargetOther(id string) bool {
-	if id == "" {
-		return false
+// lookupRoomReaction resolves the room-assigned XEP-0359 ID carried by a
+// groupchat reaction. Unlike replies, reactions must not fall back to a
+// sender ID (which another occupant can reuse) or a global message ID.
+func (b *XMPPBridge) lookupRoomReaction(room, id string) (msgHistoryEntry, bool) {
+	if room == "" || id == "" {
+		return msgHistoryEntry{}, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	e, ok := b.msgHistory[id]
-	return ok && !e.Self && !e.Owner
+	e, ok := b.msgHistory[mucReplyKey(room, id)]
+	return e, ok && e.RoomStanzaID == id
 }
 
 // recordMessageBody records a stanza ID -> (JID, body) mapping in the history

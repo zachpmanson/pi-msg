@@ -222,6 +222,15 @@ An outbound room message intended as a handoff should use an explicit
 at most once per peer-triggered run, if a room reply appears to address nobody;
 owner-triggered reports are not warned. Messages are not blocked by this warning.
 
+### Inbound room reactions
+
+A room reaction wakes only the agent that can identify the target as its own
+message by the room-assigned stanza ID in that room. Owner reactions do not
+bypass that check. Unknown targets (including evicted history), sender IDs,
+and targets in other rooms are ignored. A matching reaction quotes the target
+and includes its room and stanza ID. Reactions do not interrupt an active run
+or queue behind it. Direct-message reaction behavior is unchanged.
+
 ## Bridge commands
 
 Owner-only bridge commands accept leading room tags on the same line. For

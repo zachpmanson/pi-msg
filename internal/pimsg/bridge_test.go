@@ -301,6 +301,8 @@ func TestInboundReactionAck(t *testing.T) {
 	// buffer that used to hold it was removed in #106, and an ack carries no
 	// obligation, so nothing may interrupt or queue behind the live run.
 	b := roomBridge() // room-mode, owner zach@x.com
+	b.xmpp = NewXMPPBridge(b.acct, nil, b.log)
+	b.xmpp.recordRoomReply("team@muc.x.com", "sender-id", "target-123", "team@muc.x.com/pi", "our message", true, false)
 	b.setStreaming(true)
 	b.onInbound(InboundMessage{
 		Nick: "peppy", Room: "team@muc.x.com",
@@ -319,7 +321,7 @@ func TestInboundReactionAck(t *testing.T) {
 	b2 := roomBridge()
 	b2.rpc = &RPCClient{stdin: &nopClose{buf: new(bytes.Buffer)}} // accept the prompt pipe write
 	b2.xmpp = NewXMPPBridge(b2.acct, func(InboundMessage) {}, b2.log)
-	b2.xmpp.recordSelfMessage("target-123", "team@muc.x.com", "our message")
+	b2.xmpp.recordRoomReply("team@muc.x.com", "sender-id", "target-123", "team@muc.x.com/pi", "our message", true, false)
 	b2.onInbound(InboundMessage{
 		Nick: "peppy", Room: "team@muc.x.com",
 		From: "peppy@x.com/peppy", Reactions: []string{"\U0001FAE1"}, ReactionID: "target-123",
@@ -349,14 +351,12 @@ func TestInboundReactionAck(t *testing.T) {
 		t.Errorf("a dropped room reaction must not set a turn destination, got %q", b4.currentTurnDest())
 	}
 
-	// Path 4: the owner acks a room message that belongs to a peer → that peer's
-	// business, not ours (#106). An owner reaction to a message we cannot
-	// attribute (never seen) still wakes us: the owner is trusted traffic, and a
-	// reaction id we do not hold may be our own from before a restart.
+	// Path 4: the owner's reaction cannot wake us unless the target is ours.
+	// Cover both a known peer stanza and an ID absent from the cache.
 	b5 := roomBridge()
 	b5.rpc = &RPCClient{stdin: &nopClose{buf: new(bytes.Buffer)}}
 	b5.xmpp = NewXMPPBridge(b5.acct, func(InboundMessage) {}, b5.log)
-	b5.xmpp.recordInboundMessage("peppys-message", "team@muc.x.com/peppy", "we shipped", false)
+	b5.xmpp.recordRoomReply("team@muc.x.com", "sender-id", "peppys-message", "team@muc.x.com/peppy", "we shipped", false, false)
 	b5.onInbound(InboundMessage{
 		FromOwner: true, Room: "team@muc.x.com", Nick: "zach",
 		From: "team@muc.x.com/zach", Reactions: []string{"\u2705"}, ReactionID: "peppys-message",
@@ -368,8 +368,8 @@ func TestInboundReactionAck(t *testing.T) {
 		FromOwner: true, Room: "team@muc.x.com", Nick: "zach",
 		From: "team@muc.x.com/zach", Reactions: []string{"\u2705"}, ReactionID: "never-seen-id",
 	})
-	if !b5.reactionAckRun {
-		t.Error("the owner's reaction to an unattributable message should wake (delivered, not lost)")
+	if b5.reactionAckRun || b5.currentTurnDest() != "" {
+		t.Error("the owner's reaction to an unattributable room message must not wake us")
 	}
 
 	// Owner reacting on 1:1 renders as "owner" and turns to the owner.
@@ -398,7 +398,7 @@ func TestReactionAckRunSuppressesAutomaticReactions(t *testing.T) {
 		logs = append(logs, msg)
 	})
 	b.rpc = &RPCClient{stdin: &nopClose{buf: new(bytes.Buffer)}}
-	b.xmpp.recordSelfMessage("target-123", "team@muc.x.com", "our message")
+	b.xmpp.recordRoomReply("team@muc.x.com", "sender-id", "target-123", "team@muc.x.com/pi", "our message", true, false)
 	b.setLifecycleReactTarget("team@muc.x.com", "target-123")
 	b.onInbound(InboundMessage{
 		Nick: "peer", Room: "team@muc.x.com", From: "peer@x.com/peer",

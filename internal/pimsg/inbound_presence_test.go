@@ -171,7 +171,7 @@ func TestReactionActivityOnlyAfterAcceptance(t *testing.T) {
 			t.Run(map[bool]string{false: "idle", true: "busy"}[busy]+"/"+map[bool]string{false: "room", true: "direct"}[direct], func(t *testing.T) {
 				b, rpc := inboundPresenceBridge(t)
 				room := b.acct.Rooms[0]
-				b.xmpp.recordSelfMessage("ours", room, "our message")
+				b.xmpp.recordRoomReply(room, "sender-id", "ours", room+"/pi", "our message", true, false)
 				show, status := "away", "idle activity"
 				if busy {
 					show, status = "dnd", "drafting…"

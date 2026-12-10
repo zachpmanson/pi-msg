@@ -361,21 +361,11 @@ func TestMessageHistoryKeepsAuthor(t *testing.T) {
 	if !x.isSelfMessage("ours") {
 		t.Error("re-record unmarked our own stanza")
 	}
-	if x.replyTargetOther("ours") {
-		t.Error("our own stanza is treated as a peer's after re-record")
+	if target, ok := x.lookupMessageEntry("owners"); !ok || !target.Owner || target.Self {
+		t.Error("re-record changed the owner's authorship")
 	}
-	if x.replyTargetOther("owners") {
-		t.Error("the owner's stanza is treated as a peer's after re-record")
-	}
-	if !x.replyTargetOther("peers") {
-		t.Error("a peer's stanza is not recognised after re-record")
-	}
-	if x.replyTargetOther("never-seen") {
-		t.Error("an unknown stanza id is treated as a peer's")
-	}
-	x.recordInboundMessage("fresh", "team@muc.x.com/beltino", "hi", false)
-	if !x.replyTargetOther("fresh") {
-		t.Error("a recorded peer stanza is not recognised")
+	if target, ok := x.lookupMessageEntry("peers"); !ok || target.Owner || target.Self {
+		t.Error("re-record changed the peer's authorship")
 	}
 }
 
