@@ -53,7 +53,8 @@ func TestThreadParticipationFromRoomSendAndRootEcho(t *testing.T) {
 	if !b.xmpp.recentlySpokeInThread(room, "opaque") || !b.xmpp.RecentlySpoke(room) {
 		t.Fatalf("successful threaded send did not count as participation: %s", rpc)
 	}
-	own := b.xmpp.ownNick(room)
+	const own = "pi"
+	b.xmpp.selfNick[room] = own
 	b.xmpp.dispatchRoom(incomingMsg{from: room + "/" + own, typ: "groupchat", body: "root", id: "mine", roomStanzaID: "assigned-root"})
 	b.xmpp.dispatchRoom(incomingMsg{from: room + "/" + own, typ: "groupchat", body: "reply", id: "nested", roomStanzaID: "assigned-nested", threadID: "opaque"})
 	b.xmpp.dispatchRoom(incomingMsg{from: room + "/peer", typ: "groupchat", body: "root", id: "peer", roomStanzaID: "assigned-peer"})
