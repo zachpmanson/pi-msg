@@ -134,8 +134,9 @@ of `reply_to`. To continue a thread, send to the same conversation and copy the
 exact ID shown in the incoming prompt or `read_messages`, without the display
 quotes. For example, `send_message(to=room, text="Got it", thread_id="abc")`.
 Omit it for unthreaded sends; an empty or invalid ID is rejected. Every chunk of
-a split send carries the thread ID. It does not change destination permissions,
-mention routing, or reply watches. Slack threading additionally depends on the
+a split send carries the thread ID. It scopes ordinary owner routing as
+explained below, but does not change destination permissions, mention routing,
+or reply watches. Slack threading additionally depends on the
 bridge translating XMPP thread IDs.
 
 ## Reading history
@@ -184,14 +185,24 @@ the same rule. Block quotes, fenced code, inline code, and `user@host` tokens
 (including emails and JIDs) do not count as mentions. Messages not delivered
 as prompts are not queued for later; they remain in `read_messages`.
 
-By default, unaddressed owner traffic reaches only agents who have spoken
-in that room within the 20-minute participation window. Set the per-account
-`"untaggedOwnerToFree": true` option to also deliver these messages to free
-agents (away/XA, or not yet asked to work and not currently working). This is an
-independent decision on each bridge, not a fallback that picks one idle agent;
-if nobody qualifies, no agent receives the message. Explicit `@free` and
-`@all` summons do not depend on this option. An XEP-0461 reply to an agent's
-known stanza counts as a direct tag of that agent, including replies to
+By default, unaddressed owner traffic **without a thread ID** reaches only
+agents who have spoken in that room within the 20-minute participation window.
+Set the per-account `"untaggedOwnerToFree": true` option to also deliver these
+unthreaded messages to free agents (away/XA, or not yet asked to work and not
+currently working). This is an independent decision on each bridge, not a
+fallback that picks one idle agent; if nobody qualifies, no agent receives the
+message.
+
+An unaddressed owner message **with a thread ID** reaches only agents who
+spoke in that exact thread in that room within the same window. The agent who
+sent the root also qualifies when the client uses its room-assigned stanza ID
+as the thread ID (as Fluux does) and pi-msg observed the live room echo.
+Recent activity elsewhere in the room and `untaggedOwnerToFree` do not qualify.
+Thread participation is in memory and does not survive a bridge process restart.
+
+Explicit `@free` and `@all` summons do not depend on participation or the
+opt-in. An XEP-0461 reply to an agent's known stanza counts as a direct tag
+of that agent, including replies to
 `send_file` messages. The sender's stanza ID or a room-assigned XEP-0359 ID
 can identify the parent in the same room. No recent participation or idle
 state is needed. On a cache miss with MAM enabled, pi-msg checks up to 500

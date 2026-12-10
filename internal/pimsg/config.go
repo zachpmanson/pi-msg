@@ -132,9 +132,9 @@ type Account struct {
 	// messages (both owner and addressed non-owner commentary). Independent of
 	// the 1:1 reactions flag — you can opt into one, both, or neither.
 	RoomReactions bool `json:"roomReactions,omitempty"`
-	// UntaggedOwnerToFree also delivers unnamed owner room messages to free
-	// agents. Off by default; recent room participants still receive them.
-	// Explicit @free and @everyone summons are independent of this option.
+	// UntaggedOwnerToFree also delivers unaddressed, unthreaded owner room
+	// messages to free agents. Off by default; recent room participants still
+	// receive them. Explicit @free and @all summons are independent of this option.
 	UntaggedOwnerToFree bool `json:"untaggedOwnerToFree,omitempty"`
 	// ResetSessionOnAway starts a fresh Pi session when this account transitions
 	// from idle/available to away. Disabled by default.

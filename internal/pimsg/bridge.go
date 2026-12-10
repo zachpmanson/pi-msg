@@ -1450,9 +1450,15 @@ func (b *Bridge) classify(m InboundMessage) (roomAction, string, string) {
 	if len(addr.handles) != 0 || !m.FromOwner {
 		return actionNotOurs, m.Body, ""
 	}
-	// A threaded reply is not an unaddressed owner broadcast. The parent
+	// A stanza reply is not an unaddressed owner broadcast. The parent
 	// and body addressing were checked above, even when the parent is unknown.
 	if m.ReplyToID != "" {
+		return actionNotOurs, m.Body, ""
+	}
+	if m.ThreadID != "" {
+		if b.xmpp != nil && b.xmpp.recentlySpokeInThread(m.Room, m.ThreadID) {
+			return action, m.Body, ""
+		}
 		return actionNotOurs, m.Body, ""
 	}
 	if b.participated(m.Room) || (b.acct.UntaggedOwnerToFree && b.freeForSummons()) {
@@ -2328,7 +2334,7 @@ func (b *Bridge) roomsContract() string {
 	if b.acct.UntaggedOwnerToFree {
 		ownerRouting = "Unaddressed owner messages may reach idle agents or recent room participants"
 	}
-	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
+	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s in unthreaded chat. In a thread, unaddressed owner messages reach only recent participants in that thread; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
 }
 
 func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice, thread ...string) string {
@@ -3859,12 +3865,9 @@ func (b *Bridge) settleLocally() {
 // available to "away". Accounts may override it with awayTimeout.
 const idleAwayTimeout = 20 * time.Minute
 
-// ParticipationHorizon is how long a message we sent to a room keeps that room's
-// untagged owner traffic reaching us (#130 follow-up): if you were part of the
-// conversation, the next turn of it is yours to hear.
-//
-// It deliberately matches the default idleAwayTimeout. Per-account awayTimeout
-// overrides affect presence only; this room participation window stays 20m.
+// ParticipationHorizon is how long a message we sent keeps unaddressed owner
+// traffic in that room or thread reaching us. Per-account awayTimeout overrides
+// affect presence only; the participation window stays 20m.
 const ParticipationHorizon = idleAwayTimeout
 
 // awayActivities are pithy, fictional "what I've been up to" lines shown as

@@ -412,7 +412,8 @@ type XMPPBridge struct {
 	// keyed by bare room JID. A message we sent to a room keeps that room's
 	// untagged owner traffic reaching us for ParticipationHorizon, so an agent
 	// that was part of a conversation hears the next turn of it (#130 follow-up).
-	spokeAt map[string]time.Time
+	spokeAt       map[string]time.Time
+	threadSpokeAt map[roomThread]time.Time
 
 	// mamPending holds the in-flight XEP-0313 backfill collectors, keyed by MAM
 	// query id. The read loop appends archived messages; FetchMAM drains them
@@ -1287,6 +1288,12 @@ func (b *XMPPBridge) dispatchRoom(m incomingMsg) {
 		// Index the echo without treating it as input or satisfying reply watches.
 		if m.roomStanzaID != "" && strings.TrimSpace(m.body) != "" {
 			b.recordRoomReply(room, m.id, m.roomStanzaID, m.from, m.body, true, false)
+			// Clients such as Fluux open a thread on an unthreaded root
+			// using its room-assigned ID. Trust only the live self echo,
+			// not an ID claimed by another occupant or archived history.
+			if m.threadID == "" {
+				b.noteThreadSpoke(room, m.roomStanzaID, time.Now())
+			}
 		}
 		return
 	}
@@ -2516,6 +2523,9 @@ func (b *XMPPBridge) SendRoomReply(room, text string, reply *replyTarget, thread
 	if lastID != "" {
 		b.markOutbound()
 		b.noteSpoke(room)
+		if len(thread) > 0 && thread[0] != "" {
+			b.noteThreadSpoke(room, thread[0], time.Now())
+		}
 	}
 	return lastID
 }
