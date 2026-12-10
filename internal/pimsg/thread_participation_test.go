@@ -31,12 +31,55 @@ func TestThreadParticipationRouting(t *testing.T) {
 			setShow(b, "away", true)
 			b.xmpp.noteSpoke(room)
 			b.xmpp.noteThreadSpoke(room, "A", time.Now())
-			b.xmpp.noteThreadSpoke(room, "old", time.Now().Add(-ParticipationHorizon-time.Second))
+			b.xmpp.noteThreadSpoke(room, "old", time.Now().Add(-9*time.Hour))
 			b.xmpp.noteThreadSpoke("other@muc.x.com", "B", time.Now())
 			b.xmpp.recordRoomReply(room, "mine", "", room, "prior reply", true, false)
 			got, _, _ := b.classify(InboundMessage{Room: room, Body: tt.body, ThreadID: tt.thread, ReplyToID: tt.reply, FromOwner: !tt.peer, Addressed: tt.admitted})
 			if got != tt.want {
 				t.Fatalf("classify = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestThreadParticipationUsesItsOwnTimeout(t *testing.T) {
+	const room = "team@muc.x.com"
+	for _, tc := range []struct {
+		name, xa, window string
+		want             time.Duration
+	}{
+		{"default without XA", "", "", 8 * time.Hour},
+		{"default with short XA", "20m", "", 8 * time.Hour},
+		{"explicit override with long XA", "8h", "2h", 2 * time.Hour},
+		{"invalid duration", "", "never", 0},
+		{"zero duration", "", "0s", 0},
+		{"negative duration", "", "-1m", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Accounts: map[string]Account{"pi": {JID: "pi@x.com", Owner: "zach@x.com", Password: "fixture-only", AwayTimeout: "5m", AutoreconcileTimeout: tc.xa, ThreadParticipationTimeout: tc.window}}}
+			acct, err := resolveAccount(cfg, "pi")
+			if tc.want == 0 {
+				if err == nil {
+					t.Fatal("invalid threadParticipationTimeout was accepted")
+				}
+				return
+			}
+			if err != nil || acct.ThreadParticipationTimeout != tc.want {
+				t.Fatalf("threadParticipationTimeout = %v, err = %v, want %v", acct.ThreadParticipationTimeout, err, tc.want)
+			}
+			acct.Rooms = []string{room}
+			b := newTestBridge(acct)
+			now := time.Now()
+			b.xmpp.noteThreadSpoke(room, "recent", now.Add(-tc.want+time.Minute))
+			b.xmpp.noteThreadSpoke(room, "expired", now.Add(-tc.want-time.Minute))
+			spokeAgo(b, room, 30*time.Minute)
+			for _, c := range []struct {
+				thread string
+				want   roomAction
+			}{{"recent", actionCanonical}, {"expired", actionNotOurs}, {"", actionNotOurs}} {
+				if got, _, _ := b.classify(InboundMessage{Room: room, FromOwner: true, ThreadID: c.thread, Body: "status please"}); got != c.want {
+					t.Errorf("thread %q: classify = %v, want %v", c.thread, got, c.want)
+				}
 			}
 		})
 	}

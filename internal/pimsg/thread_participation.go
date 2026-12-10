@@ -8,7 +8,10 @@ type roomThread struct {
 	id   string
 }
 
-const threadParticipationCap = 512
+const (
+	threadParticipationCap            = 512
+	defaultThreadParticipationTimeout = 8 * time.Hour
+)
 
 func (b *XMPPBridge) noteThreadSpoke(room, id string, now time.Time) {
 	b.mu.Lock()
@@ -36,5 +39,9 @@ func (b *XMPPBridge) recentlySpokeInThread(room, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	at, ok := b.threadSpokeAt[roomThread{bareJid(room), id}]
-	return ok && time.Since(at) < ParticipationHorizon
+	window := b.acct.ThreadParticipationTimeout
+	if window <= 0 {
+		window = defaultThreadParticipationTimeout
+	}
+	return ok && time.Since(at) < window
 }

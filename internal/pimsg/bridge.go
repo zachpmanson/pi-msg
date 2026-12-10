@@ -3848,9 +3848,9 @@ func (b *Bridge) settleLocally() {
 // available to "away". Accounts may override it with awayTimeout.
 const idleAwayTimeout = 20 * time.Minute
 
-// ParticipationHorizon is how long a message we sent keeps unaddressed owner
-// traffic in that room or thread reaching us. Per-account awayTimeout overrides
-// affect presence only; the participation window stays 20m.
+// ParticipationHorizon is the fixed 20m window for unaddressed owner traffic
+// without a thread ID. Threaded traffic uses ThreadParticipationTimeout;
+// per-account awayTimeout overrides affect presence only.
 const ParticipationHorizon = idleAwayTimeout
 
 // awayActivities are pithy, fictional "what I've been up to" lines shown as

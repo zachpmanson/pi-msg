@@ -141,6 +141,9 @@ type Account struct {
 	ResetSessionOnAway bool `json:"resetSessionOnAway,omitempty"`
 	// AwayTimeout is the positive idle duration before away; unset defaults to 20m.
 	AwayTimeout string `json:"awayTimeout,omitempty"`
+	// ThreadParticipationTimeout is the positive window for unaddressed owner
+	// messages after sending in a thread. Unset defaults to 8h.
+	ThreadParticipationTimeout string `json:"threadParticipationTimeout,omitempty"`
 	// AutoreconcileTimeout opts into idle reconciliation/reset (Go duration).
 	// Missing/zero disables all automatic capture and cleanup.
 	AutoreconcileTimeout              string `json:"autoreconcileTimeout,omitempty"`
@@ -255,6 +258,7 @@ type ResolvedAccount struct {
 	UntaggedOwnerToFree               bool
 	ResetSessionOnAway                bool
 	AwayTimeout                       time.Duration
+	ThreadParticipationTimeout        time.Duration
 	AutoreconcileTimeout              time.Duration
 	AutoreconcileHistoryMessages      int
 	AutoreconcileOwnerHistoryMessages int
@@ -836,6 +840,15 @@ func resolveAccount(cfg *Config, requested string) (ResolvedAccount, error) {
 		awayTimeout = d
 	}
 
+	threadTimeout := defaultThreadParticipationTimeout
+	if s := strings.TrimSpace(acct.ThreadParticipationTimeout); s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil || d <= 0 {
+			return ResolvedAccount{}, fmt.Errorf("pi-msg: account %q has invalid threadParticipationTimeout %q: must be a positive Go duration", name, s)
+		}
+		threadTimeout = d
+	}
+
 	autoTimeout := time.Duration(0)
 	if s := strings.TrimSpace(acct.AutoreconcileTimeout); s != "" {
 		d, err := time.ParseDuration(s)
@@ -875,6 +888,7 @@ func resolveAccount(cfg *Config, requested string) (ResolvedAccount, error) {
 		UntaggedOwnerToFree:               acct.UntaggedOwnerToFree,
 		ResetSessionOnAway:                acct.ResetSessionOnAway,
 		AwayTimeout:                       awayTimeout,
+		ThreadParticipationTimeout:        threadTimeout,
 		Model:                             acct.Model,
 		Workdir:                           acct.Workdir,
 		ReconcileSkill:                    acct.ReconcileSkill,

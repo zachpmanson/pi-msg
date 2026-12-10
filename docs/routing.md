@@ -194,9 +194,13 @@ fallback that picks one idle agent; if nobody qualifies, no agent receives the
 message.
 
 An unaddressed owner message **with a thread ID** reaches only agents who
-spoke in that exact thread in that room within the same window. The agent who
-sent the root also qualifies when the client uses its room-assigned stanza ID
-as the thread ID (as Fluux does) and pi-msg observed the live room echo.
+spoke in that exact thread in that room within the last **8 hours** by default.
+Set the per-account `"threadParticipationTimeout"` to a positive Go duration
+such as `"2h"` to change only this window. It is independent of `awayTimeout`,
+`autoreconcileTimeout` (XA), and the 20-minute unthreaded room window.
+
+The agent who sent the root also qualifies when the client uses its room-assigned
+stanza ID as the thread ID (as Fluux does) and pi-msg observed the live room echo.
 Recent activity elsewhere in the room and `untaggedOwnerToFree` do not qualify.
 Thread participation is in memory and does not survive a bridge process restart.
 
