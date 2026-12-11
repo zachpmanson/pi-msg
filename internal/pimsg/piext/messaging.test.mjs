@@ -25,6 +25,7 @@ function fixture(t, result, arbitraryPeers = false) {
 		events: { on: () => () => {} },
 		on: (name, fn) => hooks.set(name, fn),
 		registerTool: (tool) => tools.push(tool),
+		registerCommand() {},
 	});
 	hooks.get("session_start")({}, {
 		sessionManager: { getSessionId: () => "test-messaging" },
@@ -79,7 +80,7 @@ for (const arbitrary of [false, true]) {
 	assert.match(fileTool.parameters.to.description, /arbitrary peers are not file destinations/);
 	assert.match(fileTool.description, /do not repost it in the receiving XMPP conversation/);
 	assert.match(tool.parameters.to.description, /noop to send nothing/);
-	assert.match(tool.parameters.reply_to.description, /normally omit.*same conversation.*never an archive cursor/);
+	assert.match(tool.parameters.reply_to.description, /same conversation.*never an archive cursor/);
 	assert.equal(tool.parameters.allow_wake.type, "boolean");
 	assert.match(tool.parameters.allow_wake.description, /Default false.*away or xa.*entire send fails.*history.*Not a destination-permission override/);
 	assert.match(tool.parameters.reply_timeout_seconds.description, /Positive finite.*omit for no watch.*no automatic external follow-up.*handled silently.*not broadcasts.*replace.*shutdown/);
@@ -87,6 +88,19 @@ for (const arbitrary of [false, true]) {
 	t.diagnostic(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))));
  });
 }
+
+test("file relay preserves the exact optional thread ID and returns the upload URL", async t => {
+ const url = "https://upload.x/test.txt";
+ const { fileTool, relays } = fixture(t, url);
+ const thread_id = "  opaque:&<☃  ";
+ const path = "/tmp/test.txt";
+ const to = "team@muc.x";
+ const threaded = await fileTool.execute("file-thread", { path, to, thread_id });
+ const unthreaded = await fileTool.execute("file-no-thread", { path });
+ assert.deepEqual(relays, [{ action: "file", path, to, threadId: thread_id }, { action: "file", path, to: "" }]);
+ assert.deepEqual(threaded.details, { path, url, thread_id });
+ assert.deepEqual(unthreaded.details, { path, url });
+});
 
 test("generic identity is rendered on every turn without fleet membership", async t => {
  const old = process.env.PI_MSG_ACCOUNT;

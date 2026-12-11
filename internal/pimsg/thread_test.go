@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"mellium.im/xmpp/stanza"
 )
 
 func TestMessageThread(t *testing.T) {
@@ -84,6 +86,61 @@ func TestSendMessageThreadWire(t *testing.T) {
 		b.handleToolRelay("thread-test", string(data))
 		if !strings.Contains(rpc.String(), "sent:") || strings.Count(wire.String(), "<thread>  Slack:&amp;&lt;  </thread>") != 2 || !strings.Contains(wire.String(), `type="`+dst.typ+`"`) {
 			t.Fatalf("failed to send two threaded %s chunks: %s", dst.typ, rpc)
+		}
+	}
+}
+
+func TestFileAnnouncementThreadWire(t *testing.T) {
+	const threadID = "  Slack:&<☃  "
+	const url = "https://upload.x/test.txt?x=1&y=2"
+	for _, tt := range []struct {
+		to, thread string
+		typ        stanza.MessageType
+	}{
+		{"team@muc.x", threadID, stanza.GroupChatMessage},
+		{"zach@x", threadID, stanza.ChatMessage},
+		{"team@muc.x", "", stanza.GroupChatMessage},
+	} {
+		b, wire, _ := messageTransportBridge(t, false)
+		if err := b.xmpp.encodeOOB(tt.to, url, tt.typ, tt.thread); err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			To     string             `xml:"to,attr"`
+			Type   stanza.MessageType `xml:"type,attr"`
+			Body   string             `xml:"body"`
+			Thread []string           `xml:"thread"`
+			Link   string             `xml:"jabber:x:oob x>url"`
+		}
+		if err := xml.NewDecoder(wire).Decode(&msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.To != tt.to || msg.Type != tt.typ || msg.Body != url || msg.Link != url {
+			t.Fatalf("unexpected file stanza: %+v", msg)
+		}
+		if tt.thread == "" && len(msg.Thread) != 0 || tt.thread != "" && (len(msg.Thread) != 1 || msg.Thread[0] != tt.thread) {
+			t.Fatalf("thread elements = %q; want %q (omitted if empty)", msg.Thread, tt.thread)
+		}
+		if got, want := b.xmpp.recentlySpokeInThread("team@muc.x", threadID), tt.typ == stanza.GroupChatMessage && tt.thread != ""; got != want {
+			t.Fatalf("room thread participation = %v, want %v", got, want)
+		}
+		if b.replied() {
+			t.Fatal("a file must not count as the required chat reply")
+		}
+	}
+}
+
+func TestFileRelayRejectsBeforeUpload(t *testing.T) {
+	for _, tt := range []struct{ payload, reason string }{
+		{`"to":"team@muc.x","threadId":null`, "thread_id must be"},
+		{`"to":"team@muc.x","threadId":""`, "thread_id must be"},
+		{`"to":"team@muc.x","threadId":"\u0000"`, "thread_id must be"},
+		{`"to":"alice@x","threadId":"valid"`, "not an allowed destination"},
+	} {
+		b, wire, rpc := messageTransportBridge(t, true)
+		b.handleToolRelay("file-test", `{"action":"file","path":"/tmp/file.txt",`+tt.payload+`}`)
+		if wire.Len() != 0 || !strings.Contains(rpc.String(), tt.reason) {
+			t.Fatalf("%s: wire=%s rpc=%s", tt.payload, wire, rpc)
 		}
 	}
 }

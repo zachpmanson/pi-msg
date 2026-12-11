@@ -813,9 +813,10 @@ ${systemPrompt}`;
 			parameters: Type.Object({
 				path: Type.String({ description: "Absolute readable path to a local file on this host" }),
 				to: Type.Optional(Type.String({ description: "Configured owner or configured room JID only; defaults to the current conversation; room members and arbitrary peers are not file destinations" })),
+				thread_id: Type.Optional(Type.String({ minLength: 1, description: "Optional XMPP <thread> ID. Copy the exact thread_id from the incoming prompt or history for the destination conversation. Omit for an unthreaded upload." })),
 			}),
 			async execute(_toolCallId, params) {
-				const p = params as { path?: string; to?: string };
+				const p = params as { path?: string; to?: string; thread_id?: string };
 				const path = String(p.path ?? "").trim();
 				if (!path) {
 					throw new Error("path is required");
@@ -823,14 +824,14 @@ ${systemPrompt}`;
 				// The relay returns the XEP-0363 share URL on success, or a failure
 				// reason (not a URL) on error — so a result that is a URL is the
 				// uploaded link, anything else is the failure reason.
-				const result = await relay("file", { path, to: p.to ?? "" });
+				const result = await relay("file", { path, to: p.to ?? "", threadId: p.thread_id });
 				const url = /^https?:\/\//.test(result) ? result : "";
 				if (!url) {
 					throw new Error(`pi-msg could not send the file ${path}: ${result}`);
 				}
 				return {
 					content: [{ type: "text", text: `Sent file ${path}. Share URL: ${url}` }],
-					details: { path, url },
+					details: { path, url, ...(p.thread_id === undefined ? {} : { thread_id: p.thread_id }) },
 				};
 			},
 		});

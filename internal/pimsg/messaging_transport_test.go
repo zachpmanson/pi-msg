@@ -131,7 +131,7 @@ func TestRoomFileReplyAddressesSender(t *testing.T) {
 	b, wire, rpc := messageTransportBridge(t, false)
 	const room = "team@muc.x"
 	const url = "https://upload.x/test.txt"
-	if err := b.xmpp.encodeOOB(room, url, stanza.GroupChatMessage); err != nil {
+	if err := b.xmpp.encodeOOB(room, url, stanza.GroupChatMessage, ""); err != nil {
 		t.Fatal(err)
 	}
 	var file struct {

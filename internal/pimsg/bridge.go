@@ -1098,6 +1098,11 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 		}
 		b.rpc.RespondUIRelay(id, "ok")
 	case "file":
+		threadID, err := parseThreadID(cmd.ThreadID)
+		if err != nil {
+			b.rpc.RespondUIRelay(id, "send_file: "+err.Error())
+			return
+		}
 		dest := cmd.To
 		if dest == "" {
 			// Default to where this turn's reply would go (room in room mode,
@@ -1111,7 +1116,9 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 		// to arbitrary JIDs.
 		if b.xmpp.classifyDest(dest) == destBlocked {
 			reason := fmt.Sprintf("send_file: %q is not an allowed destination", dest)
-			b.reply("⚠️ " + reason)
+			if threadID == "" {
+				b.reply("⚠️ " + reason)
+			}
 			b.rpc.RespondUIRelay(id, reason)
 			return
 		}
@@ -1120,10 +1127,12 @@ func (b *Bridge) handleToolRelay(id, payload string) {
 		// success the relay returns the share URL so the agent can reuse it
 		// elsewhere (e.g. paste the link into a PR), not just "ok".
 		go func() {
-			url, err := b.xmpp.SendFile(dest, cmd.Path)
+			url, err := b.xmpp.sendFile(dest, cmd.Path, threadID)
 			if err != nil {
 				reason := fmt.Sprintf("send_file %q → %s failed: %v", cmd.Path, dest, err)
-				b.reply("⚠️ " + reason)
+				if threadID == "" {
+					b.reply("⚠️ " + reason)
+				}
 				b.rpc.RespondUIRelay(id, reason)
 				return
 			}

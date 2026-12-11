@@ -139,6 +139,12 @@ explained below, but does not change destination permissions, mention routing,
 or reply watches. Slack threading additionally depends on the
 bridge translating XMPP thread IDs.
 
+`send_file(path, to?, thread_id?)` also accepts this exact ID. For example,
+`send_file(path="/tmp/demo.mp4", to=room, thread_id="abc")` sends the file
+announcement (including its download link) into that thread. The destination
+still defaults to the current conversation; the thread ID is never inferred.
+An invalid ID is rejected before upload. Omitting it leaves the upload unthreaded.
+
 ## Reading history
 
 `read_messages(target, limit?, since?, before?)` reads a room or direct-chat
@@ -158,8 +164,8 @@ History lines include these identifiers when available:
 - `[id …]` is the archive pagination cursor for `before`.
 - `[stanza …]` is the message ID for `send_message.reply_to` or
   `send_reaction.messageId`.
-- `[thread_id "…"]` is the XMPP thread ID for `send_message.thread_id`.
-  It is also shown as a `thread_id:` field in incoming prompts.
+- `[thread_id "…"]` is the XMPP thread ID for `send_message.thread_id` or
+  `send_file.thread_id`. It is also shown as a `thread_id:` field in incoming prompts.
 
 - `[room-stanza …]` is the room-assigned XEP-0359 ID. For groupchat reactions,
   use it as `send_reaction.messageId`; the bridge can also resolve a known

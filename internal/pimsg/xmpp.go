@@ -2535,6 +2535,10 @@ func (b *XMPPBridge) SendRoomReply(room, text string, reply *replyTarget, thread
 // share URL on success so the send_file relay can hand it back to the agent
 // (to reuse elsewhere, e.g. pasted into a PR) rather than discarding it.
 func (b *XMPPBridge) SendFile(to, path string) (string, error) {
+	return b.sendFile(to, path, "")
+}
+
+func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
 	session := b.currentSession()
 	if session == nil {
 		return "", fmt.Errorf("not online")
@@ -2590,7 +2594,7 @@ func (b *XMPPBridge) SendFile(to, path string) (string, error) {
 	if b.isRoomJID(bareJid(to)) {
 		typ = stanza.GroupChatMessage
 	}
-	if err := b.encodeOOB(to, slot.GetURL.String(), typ); err != nil {
+	if err := b.encodeOOB(to, slot.GetURL.String(), typ, threadID); err != nil {
 		return "", err
 	}
 	return slot.GetURL.String(), nil
@@ -2638,7 +2642,7 @@ func (b *XMPPBridge) uploadService(ctx context.Context) (string, error) {
 
 // encodeOOB sends a message whose body is url plus an XEP-0066 <x> payload, so
 // clients render it as a file/link rather than plain text.
-func (b *XMPPBridge) encodeOOB(to, url string, typ stanza.MessageType) error {
+func (b *XMPPBridge) encodeOOB(to, url string, typ stanza.MessageType, threadID string) error {
 	session := b.currentSession()
 	if session == nil {
 		return fmt.Errorf("not online")
@@ -2649,19 +2653,27 @@ func (b *XMPPBridge) encodeOOB(to, url string, typ stanza.MessageType) error {
 	}
 	msg := struct {
 		stanza.Message
-		Body string `xml:"body"`
-		X    struct {
+		Body   string `xml:"body"`
+		Thread string `xml:"thread,omitempty"`
+		X      struct {
 			XMLName xml.Name `xml:"jabber:x:oob x"`
 			URL     string   `xml:"url"`
 		}
 	}{
 		Message: stanza.Message{ID: newStanzaID(), To: toJID, Type: typ},
 		Body:    url,
+		Thread:  threadID,
 	}
 	msg.X.URL = url
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return b.encodeMessage(ctx, session, msg, to, msg.ID, url)
+	if err := b.encodeMessage(ctx, session, msg, to, msg.ID, url); err != nil {
+		return err
+	}
+	if typ == stanza.GroupChatMessage && threadID != "" {
+		b.noteThreadSpoke(to, threadID, time.Now())
+	}
+	return nil
 }
 
 // domainOf returns the domain part of a JID (after '@', before '/').
