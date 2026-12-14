@@ -173,6 +173,11 @@ History lines include these identifiers when available:
   ID, pass the room JID as `from`. Unknown IDs, rooms where reactions are
   disabled, and failed writes return an error rather than reporting success.
 
+Outgoing DM and room text (including replies) and file announcements carry an
+[XEP-0359](https://xmpp.org/extensions/xep-0359.html) `origin-id` equal to the
+sender's `<message id>`. Each chunk of a split message gets its own ID. This
+is not the server-assigned `stanza-id` and does not set or change `<thread>`.
+
 Archive cursors, stanza IDs, and thread IDs are separate. Sent messages are included
 and marked `[we sent]`. Reading is on demand and never sends a message.
 

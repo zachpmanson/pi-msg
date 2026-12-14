@@ -78,12 +78,49 @@ func TestThreadPromptEscapesMetadata(t *testing.T) {
 	}
 }
 
+// Check actual serialized direct children, independent of the outbound Go types.
+func checkContentOrigins(t *testing.T, wire string, want int) {
+	t.Helper()
+	dec := xml.NewDecoder(strings.NewReader(wire))
+	seen := make(map[string]bool)
+	for {
+		var msg struct {
+			ID      string `xml:"id,attr"`
+			Body    string `xml:"body"`
+			Origins []struct {
+				ID    string `xml:"id,attr"`
+				By    string `xml:"by,attr"`
+				Inner string `xml:",innerxml"`
+			} `xml:"urn:xmpp:sid:0 origin-id"`
+		}
+		if err := dec.Decode(&msg); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Body == "" {
+			if len(msg.Origins) != 0 {
+				t.Fatal("control stanza carried an origin-id")
+			}
+			continue
+		}
+		if msg.ID == "" || seen[msg.ID] || len(msg.Origins) != 1 || msg.Origins[0].ID != msg.ID || msg.Origins[0].By != "" || msg.Origins[0].Inner != "" {
+			t.Fatalf("invalid or repeated sender ID %q: origins %+v", msg.ID, msg.Origins)
+		}
+		seen[msg.ID] = true
+	}
+	if len(seen) != want {
+		t.Fatalf("got %d distinct origins, want %d", len(seen), want)
+	}
+}
+
 func TestSendMessageThreadWire(t *testing.T) {
 	for _, dst := range []struct{ to, typ string }{{"team@muc.x", "groupchat"}, {"zach@x", "chat"}} {
 		b, wire, rpc := messageTransportBridge(t, false)
 		payload := map[string]any{"action": "send_message", "to": dst.to, "text": strings.Repeat("a", maxBody+10), "threadId": "  Slack:&<  "}
 		data, _ := json.Marshal(payload)
 		b.handleToolRelay("thread-test", string(data))
+		checkContentOrigins(t, wire.String(), 2)
 		if !strings.Contains(rpc.String(), "sent:") || strings.Count(wire.String(), "<thread>  Slack:&amp;&lt;  </thread>") != 2 || !strings.Contains(wire.String(), `type="`+dst.typ+`"`) {
 			t.Fatalf("failed to send two threaded %s chunks: %s", dst.typ, rpc)
 		}
@@ -105,6 +142,7 @@ func TestFileAnnouncementThreadWire(t *testing.T) {
 		if err := b.xmpp.encodeOOB(tt.to, url, tt.typ, tt.thread); err != nil {
 			t.Fatal(err)
 		}
+		checkContentOrigins(t, wire.String(), 1)
 		var msg struct {
 			To     string             `xml:"to,attr"`
 			Type   stanza.MessageType `xml:"type,attr"`

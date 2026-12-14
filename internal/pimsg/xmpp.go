@@ -1825,13 +1825,35 @@ type replyElem struct {
 	ID      string   `xml:"id,attr"`
 }
 
+type originID struct {
+	XMLName xml.Name `xml:"urn:xmpp:sid:0 origin-id"`
+	ID      string   `xml:"id,attr"`
+}
+
+type oobLink struct {
+	XMLName xml.Name `xml:"jabber:x:oob x"`
+	URL     string   `xml:"url"`
+}
+
 // chatMessage is one outbound message stanza as it goes on the wire.
 type chatMessage struct {
 	stanza.Message
-	Body   string            `xml:"body"`
+	Body   string `xml:"body"`
+	Origin originID
 	Active *chatStateElement `xml:",omitempty"`
 	Reply  *replyElem        `xml:"reply,omitempty"`
 	Thread string            `xml:"thread,omitempty"`
+	Link   *oobLink          `xml:",omitempty"`
+}
+
+// XEP-0359: publish the same sender ID we record and return to the caller.
+// A room or account can add its own <stanza-id>; that is a separate identity.
+func contentStanza(id string, to jid.JID, typ stanza.MessageType, body string) chatMessage {
+	return chatMessage{
+		Message: stanza.Message{ID: id, To: to, Type: typ},
+		Body:    body,
+		Origin:  originID{ID: id},
+	}
 }
 
 // chatStanza builds one outbound message stanza. reply, when it names both an
@@ -1839,10 +1861,7 @@ type chatMessage struct {
 // nothing: one attribute alone threads nowhere, and an element with a missing
 // attribute is worse than no element.
 func chatStanza(id string, to jid.JID, typ stanza.MessageType, body string, reply *replyTarget, thread ...string) chatMessage {
-	msg := chatMessage{
-		Message: stanza.Message{ID: id, To: to, Type: typ},
-		Body:    body,
-	}
+	msg := contentStanza(id, to, typ, body)
 	if typ == stanza.ChatMessage {
 		msg.Active = &chatStateElement{XMLName: xml.Name{Space: chatStatesNS, Local: "active"}}
 	}
@@ -1880,12 +1899,13 @@ func (b *XMPPBridge) encodeChat(to, body string, typ stanza.MessageType, reply *
 	msg := chatStanza(id, toJID, typ, body, reply, thread...)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return id, b.encodeMessage(ctx, session, msg, to, id, body)
+	return id, b.encodeMessage(ctx, session, msg, to)
 }
 
 // encodeMessage gives text and file messages the same outbound identity. Record
 // before writing so the room can echo or receive a reply as soon as it arrives.
-func (b *XMPPBridge) encodeMessage(ctx context.Context, session *xmpp.Session, msg any, to, id, body string) error {
+func (b *XMPPBridge) encodeMessage(ctx context.Context, session *xmpp.Session, msg chatMessage, to string) error {
+	id, body := msg.ID, msg.Body
 	b.recordSelfMessage(id, to, body)
 	if room := bareJid(to); b.isRoomJID(room) {
 		b.recordRoomReply(room, id, "", to, body, true, false)
@@ -2651,23 +2671,12 @@ func (b *XMPPBridge) encodeOOB(to, url string, typ stanza.MessageType, threadID 
 	if err != nil {
 		return fmt.Errorf("invalid recipient %q: %w", to, err)
 	}
-	msg := struct {
-		stanza.Message
-		Body   string `xml:"body"`
-		Thread string `xml:"thread,omitempty"`
-		X      struct {
-			XMLName xml.Name `xml:"jabber:x:oob x"`
-			URL     string   `xml:"url"`
-		}
-	}{
-		Message: stanza.Message{ID: newStanzaID(), To: toJID, Type: typ},
-		Body:    url,
-		Thread:  threadID,
-	}
-	msg.X.URL = url
+	msg := contentStanza(newStanzaID(), toJID, typ, url)
+	msg.Thread = threadID
+	msg.Link = &oobLink{URL: url}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := b.encodeMessage(ctx, session, msg, to, msg.ID, url); err != nil {
+	if err := b.encodeMessage(ctx, session, msg, to); err != nil {
 		return err
 	}
 	if typ == stanza.GroupChatMessage && threadID != "" {

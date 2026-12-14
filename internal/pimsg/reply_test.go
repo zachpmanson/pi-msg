@@ -17,6 +17,7 @@ func TestDirectChatMessageClearsComposingState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkContentOrigins(t, string(out), 1)
 	if !strings.Contains(string(out), `<active xmlns="http://jabber.org/protocol/chatstates"></active>`) {
 		t.Fatalf("direct chat message missing XEP-0085 active state: %s", out)
 	}
@@ -39,6 +40,7 @@ func TestReplyStanzaGoldenXML(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	got := string(out)
+	checkContentOrigins(t, got, 1)
 	for _, want := range []string{
 		`<reply xmlns="urn:xmpp:reply:0"`,
 		`to="team@muc.x/alice"`,
