@@ -1227,8 +1227,8 @@ func (b *Bridge) onInbound(m InboundMessage) {
 		return
 	}
 	if !m.Direct {
-		// Classify using the pre-activity state: @free and owner broadcasts can
-		// depend on being away. Preserve that verdict through admission/dispatch.
+		// Presence tags and owner broadcasts depend on pre-activity state.
+		// Preserve that verdict through admission/dispatch.
 		if action, _, _ := b.classify(m); action == actionNotOurs {
 			b.log("info", fmt.Sprintf("room message in %s from %q does not address us; ignored", m.Room, m.Nick))
 			return
@@ -1373,10 +1373,13 @@ func (b *Bridge) roomNoticeFor(m InboundMessage) *roomNotice {
 	}
 	addr := parseRoomAddressing(m.Body)
 	named, _ := addr.matchName(b.acct.TriggerFor(m.Room))
-	if m.FromOwner && !named && !addr.hasAny(broadcastHandles) {
+	if named || addr.hasAny(broadcastHandles) || addr.hasAny(statusHandles) {
+		return &roomNotice{kind: noticeTag}
+	}
+	if m.FromOwner {
 		return &roomNotice{kind: noticeOwnerBroadcast}
 	}
-	if !named && addr.hasAny(freeHandles) && !addr.hasAny(broadcastHandles) {
+	if addr.hasHandle("free") {
 		return &roomNotice{kind: noticeFreeBroadcast}
 	}
 	return &roomNotice{kind: noticeTag}
@@ -1397,11 +1400,6 @@ const (
 // takes a turn, or it does not and is dropped entirely (#106). There is no third
 // tier — the ambient buffer that used to hold unaddressed chatter is gone.
 //
-// @free is the one address form gated on our own state (#130). It summons the
-// room's free agents — the away ones, plus a bridge nothing has been asked of
-// yet (see freeForSummons) — so an agent that is working, or that has worked and
-// not yet drifted away, is not addressed by it at all.
-//
 // The second return is the body to prompt with, and the third is the bare trigger
 // word when a bare mention was the only reason we were addressed (else "") —
 // the false-trigger counter.
@@ -1414,8 +1412,7 @@ func (b *Bridge) classify(m InboundMessage) (roomAction, string, string) {
 		if targets, command := taggedRoomCommand(addr.body); command != "" {
 			// Unlike chat, a tagged control never implicitly targets a reply
 			// parent or an agent mentioned in its arguments.
-			if trig != "" && (targets.hasHandle(trig) || targets.hasAny(broadcastHandles) ||
-				(targets.hasAny(freeHandles) && (m.Addressed || b.freeForSummons()))) {
+			if trig != "" && (targets.hasHandle(trig) || b.summonedBy(targets, m.Addressed)) {
 				return action, command, ""
 			}
 			return actionNotOurs, m.Body, ""
@@ -1430,10 +1427,7 @@ func (b *Bridge) classify(m InboundMessage) (roomAction, string, string) {
 	}
 	// A durable inbox entry already cleared admission before any presence or
 	// stanza history changes. A reply to our own stanza is independently aimed.
-	if m.Addressed || b.replyToOwnMessage(m) || (trig != "" && addr.hasAny(broadcastHandles)) {
-		return action, m.Body, ""
-	}
-	if trig != "" && addr.hasAny(freeHandles) && b.freeForSummons() {
+	if m.Addressed || b.replyToOwnMessage(m) || (trig != "" && b.summonedBy(addr, false)) {
 		return action, m.Body, ""
 	}
 	// A standalone @handle opts out of ordinary delivery, even if it is a
@@ -2326,7 +2320,7 @@ func (b *Bridge) roomsContract() string {
 	if b.acct.UntaggedOwnerToFree {
 		ownerRouting = "Unaddressed owner messages may reach idle agents or recent room participants"
 	}
-	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @free idle agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s in unthreaded chat. In a thread, unaddressed owner messages reach only recent participants in that thread; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
+	return fmt.Sprintf("[pi-msg: rooms: Joined rooms: %s. Use @name to route only to explicit tags and the author of a known reply parent. Without explicit tags, a bare name tags that agent without excluding others from ordinary routing. @all addresses all, @online available agents, @busy working agents, @awake both, @away away/XA agents, @free away/XA or fresh nonworking agents. Names in quotations, code, or user@host are not tags. Unaddressed peer chatter is not delivered or buffered; history remains readable. %s in unthreaded chat. In a thread, unaddressed owner messages reach only recent participants in that thread; replies to your known stanzas can also address you. Use read_messages to retrieve unseen room context.]", strings.Join(b.acct.Rooms, ", "), ownerRouting)
 }
 
 func (b *Bridge) composePrompt(body, origin, sender, reactID, reactTo, replyTo string, notice *roomNotice, thread ...string) string {
@@ -2429,19 +2423,19 @@ func (b *Bridge) writeRoomPointer(sb *strings.Builder, n roomNotice, origin, sen
 	fmt.Fprintf(sb, "Check message using read_messages(target=%q, limit=15).]", origin)
 }
 
-// matchTrigger checks for a syntactic address without applying the @free
-// presence gate or considering reply metadata and participation (see classify).
+// matchTrigger checks for a syntactic address without applying presence gates
+// or considering reply metadata and participation (see classify).
 func (b *Bridge) matchTrigger(room, body string) (bool, string) {
 	addr := parseRoomAddressing(body)
 	trig := b.acct.TriggerFor(room)
 	if targets, command := taggedRoomCommand(addr.body); command != "" && trig != "" &&
-		(targets.hasHandle(trig) || targets.hasAny(broadcastHandles) || targets.hasAny(freeHandles)) {
+		(targets.hasHandle(trig) || targets.hasBroadcast()) {
 		return true, command
 	}
 	if ok, stripped := addr.matchName(trig); ok {
 		return true, stripped
 	}
-	if trig != "" && (addr.hasAny(broadcastHandles) || addr.hasAny(freeHandles)) {
+	if trig != "" && addr.hasBroadcast() {
 		return true, addr.body
 	}
 	return false, ""
@@ -2537,13 +2531,6 @@ func (a roomAddressing) matchName(name string) (bool, string) {
 	return false, ""
 }
 
-// isAway reports whether our own presence has drifted to <show>away</show> — one
-// of the two states @free addresses (#130). It reads the same presence the room
-// sees rather than a local idle flag, so "I am away" and "the roster shows me
-// away" cannot disagree. Reconnecting no longer clears the away state (see
-// reconnectPresence), which is what makes it safe to key delivery on.
-func (b *Bridge) isAway() bool { return b.presenceShow() == "away" || b.presenceShow() == "xa" }
-
 // presenceShow is our own current <show> ("" = available), or "" when there is
 // no connection to ask.
 func (b *Bridge) presenceShow() string {
@@ -2567,13 +2554,12 @@ func (b *Bridge) presenceShow() string {
 // drifted away stays out of reach: waking it is a deliberate act, so tag it or
 // write @everyone.
 func (b *Bridge) freeForSummons() bool {
-	if b.hasRun() {
-		return b.isAway()
-	}
-	// Nothing has been asked of this bridge yet. It counts as free unless it is
-	// visibly working: a start directive sets dnd a moment before pi emits
-	// agent_start, which is what sets the flag above.
-	return b.presenceShow() != "dnd"
+	return freeAt(b.presenceShow(), !b.hasRun())
+}
+
+func freeAt(show string, fresh bool) bool {
+	// A start directive can set dnd even before agent_start marks a run.
+	return sleepingShow(show) || (fresh && show != "dnd")
 }
 
 // participated reports whether we were recently part of this room's
@@ -2636,15 +2622,39 @@ func (a roomAddressing) bareMention(name string) string {
 // that had been decommissioned).
 var broadcastHandles = []string{"everyone", "all", "here"}
 
-// freeHandles address only the room's FREE agents (#130). "Free" means our
-// presence has drifted to <show>away</show>, or we are a bridge nothing has been
-// asked of since it came up — the state a freshly deployed fleet is in, which
-// would otherwise be unreachable for its awayTimeout. A dnd agent is working; a
-// listening one that has already run is available but has deliberately not been
-// handed anything for the quiet period. An agent reached this way still answers
-// in the room like any other turn, so it must not talk over work in flight or
-// wake a fleet that is mid-round.
-var freeHandles = []string{"free"}
+// Unlike @free, these tags depend only on the published XMPP show.
+var statusHandles = []string{"online", "busy", "awake", "away"}
+
+func (a roomAddressing) hasBroadcast() bool {
+	return a.hasAny(broadcastHandles) || a.hasAny(statusHandles) || a.hasHandle("free")
+}
+
+// Chat and tagged controls use the same presence snapshot. An admitted control
+// keeps its original verdict even if activity or replay changed our presence.
+func (b *Bridge) summonedBy(a roomAddressing, admitted bool) bool {
+	if admitted {
+		return a.hasBroadcast()
+	}
+	if len(a.handles) == 0 {
+		return false
+	}
+	return a.matchesBroadcast(b.presenceShow(), !b.hasRun())
+}
+
+func (a roomAddressing) matchesBroadcast(show string, fresh bool) bool {
+	if a.hasAny(broadcastHandles) || (a.hasHandle("free") && freeAt(show, fresh)) {
+		return true
+	}
+	switch show {
+	case "", "chat":
+		return a.hasHandle("online") || a.hasHandle("awake")
+	case "dnd":
+		return a.hasHandle("busy") || a.hasHandle("awake")
+	case "away", "xa":
+		return a.hasHandle("away")
+	}
+	return false
+}
 
 func mentionWord(r rune) bool {
 	return r == '_' || r == '-' || unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r)
@@ -2805,12 +2815,12 @@ func (b *Bridge) handleIssues(room, body string) (unknown []string, selfTag stri
 	if i := strings.IndexByte(b.acct.Owner, '@'); i > 0 {
 		known[strings.ToLower(b.acct.Owner[:i])] = struct{}{}
 	}
-	// "@everyone" and friends address the whole room, so they are real handles,
-	// not typos — and so is @free, which addresses the room's away agents.
+	// Broadcasts are valid even when no current occupant qualifies.
+	known["free"] = struct{}{}
 	for _, h := range broadcastHandles {
 		known[h] = struct{}{}
 	}
-	for _, h := range freeHandles {
+	for _, h := range statusHandles {
 		known[h] = struct{}{}
 	}
 	seen := map[string]struct{}{}
@@ -2941,7 +2951,7 @@ func (b *Bridge) addressesRoom(room, body string) bool {
 	if me == "" {
 		me = b.acct.Nick
 	}
-	if addr.hasAny(broadcastHandles) || addr.hasAny(freeHandles) {
+	if addr.hasBroadcast() {
 		return true
 	}
 	for _, n := range occupants {
@@ -4716,7 +4726,7 @@ func (b *Bridge) deliverRecovered(msgs []InboundMessage, inboxes []inboxEntry) {
 			action, _, _ := b.classify(m)
 			if _, tagged := taggedRoomCommand(m.Body); m.FromOwner && tagged != "" {
 				// As for live delivery, do not hold an off-target control at a
-				// /next boundary. Preserve the pre-activity @free verdict.
+				// /next boundary. Preserve the pre-activity presence verdict.
 				if action == actionNotOurs {
 					b.xmpp.markSeen(stanzaDeliveryKey(m.Room, m.ID))
 					b.noteInboundHandled()

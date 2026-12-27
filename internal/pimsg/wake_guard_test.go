@@ -80,6 +80,10 @@ func TestWakeGuardRoomTransport(t *testing.T) {
 		{name: "all", text: "@all lane claimed", show: "xa", node: capsNode, blocked: true},
 		{name: "here", text: "@here lane claimed", show: "away", node: capsNode, blocked: true},
 		{name: "free", text: "@free lane claimed", show: "xa", node: capsNode, blocked: true},
+		{name: "away tag", text: "@away check in", show: "away", node: capsNode, blocked: true},
+		{name: "away includes xa", text: "@busy @AWAY check in", show: "xa", node: capsNode, blocked: true},
+		{name: "awake only", text: "@online @busy @awake check in", show: "away", node: capsNode},
+		{name: "awake plus name", text: "@awake @alice check in", show: "xa", node: capsNode, blocked: true},
 		{name: "quoted broadcast", text: "`@everyone`", show: "away", node: capsNode},
 		{name: "chunkable", text: "@alice " + strings.Repeat("large message ", 10000), show: "away", node: capsNode, blocked: true},
 	} {

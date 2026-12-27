@@ -20,6 +20,13 @@ func TestTaggedRoomControls(t *testing.T) {
 		{body: "@free /new", name: "new"},
 		{body: "@free /new", busy: true},
 		{body: "@free &", name: "next", busy: true, admitted: true},
+		{body: "@busy /next", busy: true, name: "next"},
+		{body: "@busy /next"},
+		{body: "@busy /next", admitted: true, name: "next"},
+		{body: "@online /new", busy: true},
+		{body: "@away /new", admitted: true, name: "new"},
+		{body: "@awake /name @away", name: "name", arg: "@away"},
+		{body: "@other /name @awake"},
 		{body: "@pi /next", name: "next"},
 		{body: "@all /new didn't work"},
 		{body: "@all /new\nHere is what happened"},
@@ -29,9 +36,9 @@ func TestTaggedRoomControls(t *testing.T) {
 		{body: "@pi@example.org /new"},
 		{body: "@all /unk"},
 	} {
-		b := roomBridge()
+		b, _ := roomWith()
 		if tc.busy {
-			b.markRan()
+			setShow(b, "dnd", true)
 		}
 		m := InboundMessage{Room: "team@muc.x.com", Body: tc.body, FromOwner: true, Addressed: tc.admitted}
 		name, arg, ok := boundaryCommand(m, b)
@@ -47,7 +54,7 @@ func TestTaggedRoomControls(t *testing.T) {
 
 func TestTaggedHistoricalControlNeedsVerifiedOrigin(t *testing.T) {
 	b := roomBridge()
-	for _, tag := range []string{"@all", "@free", "@pi"} {
+	for _, tag := range []string{"@all", "@free", "@online", "@awake", "@pi"} {
 		m := InboundMessage{Room: "team@muc.x.com", Body: tag + " /new", Historical: true, FromOwner: true, RealJID: b.acct.Owner}
 		if _, _, ok := boundaryCommand(b.recoveredRoomAuthor(m), b); ok {
 			t.Errorf("current occupant map authorized historical %s", m.Body)

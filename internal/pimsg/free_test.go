@@ -32,9 +32,7 @@ func setShow(b *Bridge, show string, ran bool) {
 
 // @free is a room-wide handle like @everyone, and it carries the same
 // requirements: the sigil is mandatory ("free" alone is ordinary prose) and the
-// handle must end at a word boundary. It is also the ONE form the classification
-// gate applies to, so freeOnlyBroadcast must not claim a body that also carries
-// an unconditional handle — @all is the forcing function and always wins.
+// handle must end at a word boundary. @all always wins over a presence gate.
 func TestFreeHandleSyntax(t *testing.T) {
 	b := roomBridge()
 	cases := []struct {
@@ -58,7 +56,7 @@ func TestFreeHandleSyntax(t *testing.T) {
 			t.Errorf("matchTrigger(%q) = %v, want %v", c.in, got, c.addressed)
 		}
 		addr := parseRoomAddressing(c.in)
-		if got := addr.hasAny(freeHandles) && !addr.hasAny(broadcastHandles); got != c.freeOnly {
+		if got := addr.hasHandle("free") && !addr.hasAny(broadcastHandles); got != c.freeOnly {
 			t.Errorf("free-only broadcast (%q) = %v, want %v", c.in, got, c.freeOnly)
 		}
 	}

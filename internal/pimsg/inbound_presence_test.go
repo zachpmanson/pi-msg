@@ -105,6 +105,8 @@ func TestAddressedInboundActivityAndPreActivityVerdict(t *testing.T) {
 		{name: "everyone broadcast", body: "@everyone do this", show: "away"},
 		{name: "all broadcast", body: "@all do this", show: "away"},
 		{name: "peer free", body: "@free do this", show: "away"},
+		{name: "peer busy", body: "@busy report in", show: "dnd"},
+		{name: "owner extended away", body: "@away report in", show: "xa", owner: true},
 		{name: "owner free", body: "@free do this", show: "away", owner: true},
 		{name: "owner untagged away opted in", body: "do this", show: "away", owner: true, untaggedOwnerToFree: true},
 		{name: "owner recent participant", body: "do this", owner: true, participating: true},
@@ -146,14 +148,14 @@ func TestAddressedInboundActivityAndPreActivityVerdict(t *testing.T) {
 
 func TestIneligibleBroadcastPreservesPresence(t *testing.T) {
 	for _, owner := range []bool{false, true} {
-		for _, body := range []string{"@free do this", "do this"} {
+		for _, body := range []string{"@free do this", "@busy do this", "@away do this", "do this"} {
 			t.Run(body+"/"+map[bool]string{false: "peer", true: "owner"}[owner], func(t *testing.T) {
 				b, rpc := inboundPresenceBridge(t)
 				b.xmpp.SetPresence("", "listening")
 				since := time.Now().Add(-time.Minute)
 				b.idleSince = since
-				// Recent participation allows owner chatter, but never widens @free.
-				if body == "@free do this" {
+				// Recent participation allows owner chatter, but never widens presence tags.
+				if body[0] == '@' {
 					spokeAgo(b, b.acct.Rooms[0], time.Minute)
 				}
 				b.onInbound(InboundMessage{Room: b.acct.Rooms[0], Nick: "peer", Body: body, FromOwner: owner})

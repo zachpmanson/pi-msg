@@ -56,7 +56,9 @@ Room checks use current room/nickname presence and the same exclusive `@name`
 and additive bare-name rules as inbound delivery, including filtering quotes,
 code and `user@host` tokens.
 They also check the current author of a threaded reply and broadcasts
-(e.g. `@all`, `@here`, `@free`). Configured peer trigger aliases that
+that include sleeping agents (`@all`, `@here`, `@everyone`, `@free`, `@away`).
+`@online`, `@busy` and `@awake` alone never require a wake override.
+Configured peer trigger aliases that
 differ from the nickname are not advertised/discovered, so only nickname-based
 addressing can be checked. The guard does not change inbound broadcast routing.
 An anonymous occupant can still be recognized through its advertised caps.
@@ -79,7 +81,7 @@ Failed sends and `to: noop` do not arm watches.
 
 A fresh body-bearing DM from the destination peer satisfies its watch. In a
 room, only a direct address to this agent or a threaded reply to the watched
-stanza qualifies. General chatter, `@all` / `@free` broadcasts, participation
+stanza qualifies. General chatter, broadcasts (including presence tags), participation
 window traffic, own echoes, typing, presence, receipts, delayed history, archive
 reads, and replay do not satisfy watches merely by being routed or observed.
 
@@ -187,8 +189,19 @@ Standalone `@name` tags make routing exclusive: pi-msg delivers to the
 explicitly tagged agents and the known reply-parent author, not to agents
 mentioned only by bare name or normally eligible through participation. An
 unknown `@name` still makes the message exclusive, but matches no agent.
-`@all` addresses the room; `@free` adds idle agents (away/XA or not yet asked
-to work and not currently working).
+`@all` addresses the entire room. Presence tags select agents by their XMPP
+state when the message arrives, before the message itself changes that state:
+
+| Tag | Recipients |
+| --- | --- |
+| `@online` | Available (`show` empty or `chat`), including agents that just finished work |
+| `@busy` | Working (`dnd`), including background work |
+| `@awake` | `@online` or `@busy` |
+| `@away` | Away or extended away (`away` or `xa`) |
+| `@free` | `@away`, plus nonworking agents that have not started a run since startup or `/new` |
+
+Tags combine: `@busy @away` reaches both groups. A newly started, available
+agent matches both `@online` and `@free`.
 
 Without any explicit tags, a bare name tags that agent and leaves ordinary
 unaddressed routing in place for everyone else. `name:` and `name,` follow
@@ -215,7 +228,7 @@ stanza ID as the thread ID (as Fluux does) and pi-msg observed the live room ech
 Recent activity elsewhere in the room and `untaggedOwnerToFree` do not qualify.
 Thread participation is in memory and does not survive a bridge process restart.
 
-Explicit `@free` and `@all` summons do not depend on participation or the
+Presence tags and `@all` do not depend on participation or the
 opt-in. An XEP-0461 reply to an agent's known stanza counts as a direct tag
 of that agent, including replies to
 `send_file` messages. The sender's stanza ID or a room-assigned XEP-0359 ID
@@ -249,7 +262,7 @@ or queue behind it. Direct-message reaction behavior is unchanged.
 ## Bridge commands
 
 Owner-only bridge commands accept leading room tags on the same line. For
-example, `@name /new` resets one agent, `@free /new` resets eligible free agents,
+example, `@name /new` resets one agent, `@busy /next` queues a boundary for busy agents,
 and `@all /new` resets every addressed bridge in the room, even during active
 turns. Only the leading tags select recipients of a tagged control, not the
 reply parent or mentions in arguments. A sentence like `@all /new didn't work`

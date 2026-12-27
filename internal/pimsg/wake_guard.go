@@ -162,7 +162,6 @@ func (b *XMPPBridge) sleepingMessageTargets(to, text string, reply *replyTarget,
 	targetSet := make(map[string]bool)
 	for i, part := range parts {
 		addr := parseRoomAddressing(part)
-		broadcast := addr.hasAny(broadcastHandles) || addr.hasAny(freeHandles)
 		partReply := replyForChunk(i, reply)
 		for endpoint, p := range b.peerPresence {
 			if bareJid(endpoint) != roomJID || !p.agent || !sleepingShow(p.show) || b.wakeExemptJID(p.jid) {
@@ -173,7 +172,8 @@ func (b *XMPPBridge) sleepingMessageTargets(to, text string, reply *replyTarget,
 				continue
 			}
 			addressed, _ := addr.matchName(nick)
-			if broadcast || addressed || (partReply != nil && canonicalPeerJID(partReply.author) == endpoint) {
+			// Only sleeping peers reach this point, so freshness cannot affect @free.
+			if addr.matchesBroadcast(p.show, false) || addressed || (partReply != nil && canonicalPeerJID(partReply.author) == endpoint) {
 				targetSet[nick+" ("+p.show+")"] = true
 			}
 		}
