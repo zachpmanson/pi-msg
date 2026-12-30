@@ -146,7 +146,9 @@ falls back to `default`. For an intentional alternate name, add a top-level
 existing accounts and cannot shadow account names or chain through other aliases.
 They retain the target account's canonical name for session/inbox state.
 
-In 1:1 mode only the `owner` JID may drive the agent. Outbound chat is sent only by `send_message`; see [Messaging and Room Addressing](docs/routing.md).
+For independent app calls, see [Stateless XMPP requests](docs/request.md): `mode: "request"` runs a fresh tool-free Pi for each allowed DM and replies with a schema-validated JSON file. It never opens a chat session.
+
+In ordinary 1:1 chat mode only the `owner` JID may drive the agent. Outbound chat is sent only by `send_message`; see [Messaging and Room Addressing](docs/routing.md).
 
 Provider failures (usage limits, exhausted credits, authentication errors, etc.)
 are reported directly to the owner as `⚠️ Model run failed: …`, without requiring

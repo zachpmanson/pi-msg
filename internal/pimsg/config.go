@@ -102,6 +102,10 @@ type RoomSpec struct {
 // Account is one XMPP account the bridge can connect as, as stored in the
 // config file. Only jid/password/owner are required; the rest have defaults.
 type Account struct {
+	Mode           string          `json:"mode,omitempty"`
+	AllowedSenders json.RawMessage `json:"allowedSenders,omitempty"`
+	TimeoutSeconds *int            `json:"timeoutSeconds,omitempty"`
+	MaxQueued      *int            `json:"maxQueued,omitempty"`
 	// JID is the bare JID of the bot account, e.g. "pi@chat.example.com".
 	JID string `json:"jid"`
 	// Password for the bot account.
@@ -223,6 +227,9 @@ func (a *Account) UnmarshalJSON(data []byte) error {
 	if _, ok := keys["errorRoom"]; ok {
 		return errors.New("errorRoom is retired; remove the key and any rooms entry with role error (do not convert it to a normal room)")
 	}
+	if err := checkModeFields(data, keys); err != nil {
+		return err
+	}
 	return json.Unmarshal(data, (*plain)(a))
 }
 
@@ -245,6 +252,8 @@ type Config struct {
 // ResolvedAccount is a fully-resolved account ready to connect with, defaults
 // applied. RoomMode reports whether any room was set.
 type ResolvedAccount struct {
+	// A nil policy preserves the ordinary chat path, including owner-only DMs.
+	Request                           *requestPolicy
 	Name                              string
 	JID                               string
 	Password                          string
@@ -871,7 +880,12 @@ func resolveAccount(cfg *Config, requested string) (ResolvedAccount, error) {
 		return ResolvedAccount{}, fmt.Errorf("pi-msg: account %q cannot combine autoreconcileTimeout with resetSessionOnAway", name)
 	}
 
+	policy, err := resolveRequestPolicy(acct)
+	if err != nil {
+		return ResolvedAccount{}, fmt.Errorf("pi-msg: account %q: %w", name, err)
+	}
 	return ResolvedAccount{
+		Request:                           policy,
 		AutoreconcileTimeout:              autoTimeout,
 		AutoreconcileHistoryMessages:      recent,
 		AutoreconcileOwnerHistoryMessages: owner,
@@ -903,7 +917,7 @@ func resolveAccount(cfg *Config, requested string) (ResolvedAccount, error) {
 		PingInterval:         pingInterval,
 		Avatar:               strings.TrimSpace(acct.Avatar),
 		MinCreditUsd:         maxCreditUsd(acct.CreditWatch),
-		MAM:                  acct.MAM == nil || *acct.MAM,
+		MAM:                  policy == nil && (acct.MAM == nil || *acct.MAM),
 		LastActivity:         acct.LastActivity == nil || *acct.LastActivity,
 	}, nil
 }

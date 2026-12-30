@@ -3,6 +3,7 @@ module github.com/zachpmanson/pi-msg
 go 1.26.4
 
 require (
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	mellium.im/sasl v0.3.2
 	mellium.im/xmlstream v0.15.4
 	mellium.im/xmpp v0.23.0

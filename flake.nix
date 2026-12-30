@@ -29,7 +29,7 @@
           src = ./.;
           # Hash of the Go module dependencies. Bump when go.mod/go.sum change:
           # set to pkgs.lib.fakeHash, run `nix build`, and copy the reported hash.
-          vendorHash = "sha256-9wjQDjRsdcuzuWMNar6BDtGWlbyqQUBY8mtv/I+zzU4=";
+          vendorHash = "sha256-JBSl7p4gwQoL4KlD6W8ayOQms/QZOHWxOJBpKmfDXG4=";
           # Single static bin from cmd/pi-msg.
           meta = {
             description = "Bridge the Pi coding agent to XMPP.";

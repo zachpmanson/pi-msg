@@ -60,6 +60,12 @@ func Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if acct.Request != nil {
+		if *promptFlag != "" || *commandFlag != "" {
+			return errors.New("request mode does not accept startup prompts")
+		}
+		return runRequestAccount(ctx, acct)
+	}
 	debug := os.Getenv("PI_MSG_DEBUG") != ""
 	b := NewBridge(acct, debug)
 	b.initialPrompt = *promptFlag
@@ -122,6 +128,10 @@ func printAccountSummary(a ResolvedAccount) {
 	}
 	if a.Model != "" {
 		fmt.Fprintf(out, "model: %s\n", a.Model)
+	}
+	if p := a.Request; p != nil {
+		fmt.Fprintf(out, "mode: request (DM only)\npublic: %t\nallowed senders: %d\ntimeout: %s\nmax queued: %d\n", p.public, len(p.senders), p.timeout, p.maxQueued)
+		return
 	}
 	fmt.Fprintf(out, "nick: %s\n", a.Nick)
 	fmt.Fprintf(out, "mam backfill: %t\n", a.MAM)

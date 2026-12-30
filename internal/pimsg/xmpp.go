@@ -1020,6 +1020,9 @@ type incomingMsg struct {
 func (b *XMPPBridge) handle(t xmlstream.TokenReadEncoder, start *xml.StartElement) error {
 	switch start.Name.Local {
 	case "message":
+		if b.acct.Request != nil {
+			return b.readRequest(t, start)
+		}
 		toks, err := xmlstream.ReadAll(t)
 		if err != nil {
 			return err
@@ -1068,6 +1071,11 @@ func (b *XMPPBridge) handle(t xmlstream.TokenReadEncoder, start *xml.StartElemen
 		b.dispatch(m)
 		return nil
 	case "presence":
+		if b.acct.Request != nil {
+			// No roster subscriptions or chat peer tracking on a request receiver.
+			_, err := xmlstream.Copy(xmlstream.Discard(), t)
+			return err
+		}
 		toks, err := xmlstream.ReadAll(t)
 		if err != nil {
 			return err
@@ -1906,7 +1914,9 @@ func (b *XMPPBridge) encodeChat(to, body string, typ stanza.MessageType, reply *
 // before writing so the room can echo or receive a reply as soon as it arrives.
 func (b *XMPPBridge) encodeMessage(ctx context.Context, session *xmpp.Session, msg chatMessage, to string) error {
 	id, body := msg.ID, msg.Body
-	b.recordSelfMessage(id, to, body)
+	if b.acct.Request == nil {
+		b.recordSelfMessage(id, to, body)
+	}
 	if room := bareJid(to); b.isRoomJID(room) {
 		b.recordRoomReply(room, id, "", to, body, true, false)
 	}
@@ -2559,6 +2569,12 @@ func (b *XMPPBridge) SendFile(to, path string) (string, error) {
 }
 
 func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return b.sendFileContext(ctx, to, path, threadID)
+}
+
+func (b *XMPPBridge) sendFileContext(ctx context.Context, to, path, threadID string) (string, error) {
 	session := b.currentSession()
 	if session == nil {
 		return "", fmt.Errorf("not online")
@@ -2570,9 +2586,6 @@ func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
 	if fi.IsDir() {
 		return "", fmt.Errorf("%s is a directory", path)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
 	svc, err := b.uploadService(ctx)
 	if err != nil {
 		return "", err
@@ -2590,6 +2603,12 @@ func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("requesting upload slot: %w", err)
 	}
+	if slot.PutURL == nil || slot.GetURL == nil || slot.PutURL.Hostname() == "" || slot.GetURL.Hostname() == "" {
+		return "", fmt.Errorf("invalid upload slot")
+	}
+	if b.acct.Request != nil && (slot.PutURL.Scheme != "https" || slot.GetURL.Scheme != "https" || slot.PutURL.User != nil || slot.GetURL.User != nil) {
+		return "", fmt.Errorf("request uploads require HTTPS without userinfo")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -2600,7 +2619,11 @@ func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
 		return "", err
 	}
 	req.ContentLength = fi.Size()
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if b.acct.Request != nil {
+		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("uploading file: %w", err)
 	}
@@ -2615,6 +2638,9 @@ func (b *XMPPBridge) sendFile(to, path, threadID string) (string, error) {
 		typ = stanza.GroupChatMessage
 	}
 	if err := b.encodeOOB(to, slot.GetURL.String(), typ, threadID); err != nil {
+		if b.acct.Request != nil {
+			return slot.GetURL.String(), err // Retry notification, not inference or PUT.
+		}
 		return "", err
 	}
 	return slot.GetURL.String(), nil
